@@ -1,0 +1,13 @@
+# encoding: utf-8
+---
+recipe:
+  Rx: all
+  description: >-
+    完整安装、更新 rime-aime 配方
+install_files: >-
+  rime_aime.schema.yaml
+  rime_aime.dict.yaml
+  default.yaml
+  squirrel.yaml
+  recipe.yaml
+  recipe.toml

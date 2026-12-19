@@ -1,0 +1,59 @@
+# rime-aime 示例配置
+# 复制到 ~/Library/Rime/ai_candidate.yaml（建议 chmod 600），或运行：
+#   rime-ai-config init --provider openai \
+#     --api-url https://api.deepseek.com/chat/completions \
+#     --api-key sk-xxx --model deepseek-flash
+# 修改后需在鼠须管菜单点击“重新部署”。
+
+enabled: true
+
+# openai（OpenAI 兼容 Chat Completions）或 anthropic（Messages API）
+provider: openai
+api_url: https://api.deepseek.com/chat/completions
+# 可直接填密钥，或用 "env:环境变量名" / api_key_file
+api_key: sk-replace-me
+# api_key_file: ai_candidate.key
+# 模型 ID（填服务商 API 文档给出的 ID，不是展示名）：
+#   deepseek-flash    更快（推荐，配合内置严格提示词与音节分隔；常用 0.2–0.5 秒）
+#   deepseek-v4-pro   较慢/较贵，复杂错拼场景可备用
+model: deepseek-flash
+
+# 触发：停止输入 debounce_ms 毫秒后自动后台请求；输入长度需在 [min, max] 之间（按字母数）
+# 原生异步引擎在请求完成后自动刷新候选窗，无需触发键
+debounce_ms: 250
+min_input_length: 2
+max_input_length: 120
+
+# 候选位置：first 置顶（空格可直接上屏 AI 结果），last 沉底
+position: first
+# AI 结果数量（1-9）：多候选时一次请求让模型输出多行，按推荐顺序显示
+result_count: 1
+# 多候选最短拼音长度：拼音短于该长度时只保留最可能的 1 条（避免凑数）；0 = 不限制
+multi_min_input_length: 12
+quality: 1000000
+comment: "✨ AI"
+
+# 请求参数
+timeout_ms: 15000
+connect_timeout_ms: 4000
+max_tokens: 80
+temperature: 0.2          # 设为 -1 则不发送该参数（部分推理模型不接受）
+# 思考模式（OpenAI 兼容协议）：
+#   disabled / off   关闭思考；DeepSeek V4.1 默认开启思考，不关闭时 80 tokens 可能全花在
+#                    思考上导致 content 为空。留空/auto 时对 DeepSeek 自动设为 disabled
+#   enabled / on     开启思考，可配合 reasoning_effort（如 high / max，按服务商支持）
+thinking: disabled
+# reasoning_effort: high
+context_chars: 24         # 附带光标前最近多少字的已上屏内容，0 关闭
+max_output_chars: 120
+
+# 自定义系统提示词（留空使用内置的逐音节严格还原提示词）
+# system_prompt: |
+#   你是一个中文拼音输入法的整句候选引擎……
+
+# 开启后写详细日志到 ~/Library/Rime/ai_candidate.log（含输入与结果，注意隐私）
+debug: false
+
+# 自动学习：从已上屏文本统计常用词、标点/口吻/中英混排习惯，写入 ~/Library/Rime/ai_memory.json
+# 并在后续请求中注入提示词；可在 rime-ai-config tui ->「词库与记忆」中管理或关闭
+auto_learn: true

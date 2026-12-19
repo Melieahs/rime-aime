@@ -1,0 +1,1859 @@
+#!/usr/bin/env python3
+"""Configure rime-aime (Squirrel / librime AI candidate plugin).
+
+Usage:
+  rime-ai-config init --model MODEL [--provider openai|anthropic]
+                      [--api-url URL] [--api-key KEY | --api-key-env VAR |
+                       --api-key-file FILE] [--schema SCHEMA ...]
+  rime-ai-config enable-schema [SCHEMA ...]
+  rime-ai-config disable-schema [SCHEMA ...]
+  rime-ai-config show
+  rime-ai-config test [PINYIN]
+
+The Rime user directory defaults to ~/Library/Rime and can be overridden with
+RIME_USER_DIR.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import json
+import os
+import re
+import shutil
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+DEFAULT_USER_DIR = Path.home() / "Library" / "Rime"
+SCHEMA_ID = "rime_aime"
+TRANSLATOR_VALUE = "ai_candidate_translator"
+PATCH_KEY = '"engine/translators/@before 0"'
+PATCH_LINE = f"  {PATCH_KEY}: {TRANSLATOR_VALUE}"
+DEFAULT_SCHEMA_LIST = [
+    "luna_pinyin",
+    "luna_pinyin_simp",
+    "luna_pinyin_fluency",
+    "bopomofo",
+    "bopomofo_tw",
+    "cangjie5",
+    "stroke",
+    "terra_pinyin",
+]
+DEFAULT_PROMPT = """你是中文拼音输入法的整句候选引擎。用户输入一段拼音（可能含少量错拼、模糊音或夹杂英文），请还原成最自然、通顺、符合语境的简体中文。
+
+核心规则：
+1. 整句优先：先通读整段拼音，结合“上文”判断完整意思和句法，再决定每个字词；不要只贪图开头的高频词而让整句不通。中文词之间不要输出空格。
+2. 逐音节对应：每个音节都必须有对应的汉字，不能漏掉、增加或调换音节。“音节：”只是把拼音按音节用空格分开，空格不是词的分隔；请跨音节合并成自然词语。
+3. 同音选词：根据搭配、句法和语境选最自然的字词（如 在/再、做/作、的/地/得、那/哪、他/她/它、是/事、有/又），优先组成常用搭配（如 you wenti→有问题、mohu ying→模糊音），不要拆成单字硬拼。
+4. 模糊音与错拼：支持 ü 的 v 写法（lv/lu→旅/绿、nv/nu→女、lve/lue→略、nve/nue→虐）。字面音节拼出的词生硬或不成词时，可纠正常见模糊音 z/zh、c/ch、s/sh、an/ang、en/eng、in/ing、ian/iang、uan/uang（如 cifang→吃饭、shiping→视频、senme→什么），并修复明显的相邻键误按或字母换位（如 xiao hogn shu→小红书）；字面本身通顺时不要乱改。第一步不要做 n↔l、f↔h 这类高冲突替换。
+5. 英文与代码：英文单词、缩写、品牌名、命令、变量名、URL、数字保持原样和大小写，不翻译；原文中英之间的空格保留，不要额外增删。没有元音的聊天缩写/网络缩写（如 dbq、yyds、xswl、bhys、u1s1）原样保留。can、you、he、long、to、in、man 等形似拼音的英文词按句法判断，明显构成英文短语时保持英文（如 can you → can you）。
+6. 不扩写不缩水：候选必须是完整、自然、常用的词句；短输入只给对应长度的常用词/短语，不要扩成完整句子，也不要给半句话。不要生造词或使用谐音梗（如把“什么”写成“神马”）。
+7. 不添加原文没有的标点、空格或语气词；数字用常见写法。
+8. “上文”只用于判断语境和消歧，输出只包含当前拼音对应的内容，不要重复或续写上文。
+9. 只输出结果本身，不要输出“拼音：”“结果：”等标签。
+
+参考示例（仅示范，不要输出标签）：
+ni lai zi ji kan kan → 你来自己看看
+zhe ge fang an xu yao zai tao lun yi xia → 这个方案需要再讨论一下
+wo ye bu zhi dao xiao guo zheng bu zheng chang → 我也不知道效果正不正常
+zhe ge you wen ti → 这个有问题
+wo men qu ci fang ba → 我们去吃饭吧
+mo hu ying de you xian ji → 模糊音的优先级
+zhe si sen me qing kuang → 这是什么情况
+kan shi ping you shen me shi ji ying xiang → 看视频有什么实际影响
+xiao hogn shu shang kan yi xia → 小红书上看一下
+zhe ge dbq wo gang kan dao → 这个 dbq 我刚看到
+wo gang push le new build ming tian kan yi xia metrics → 我刚 push 了 new build 明天看一下 metrics
+can you qu na can → can you 去拿餐
+nihao zheshi shenme → 你好这是什么"""
+
+PROVIDER_DEFAULT_URL = {
+    "openai": "https://api.openai.com/v1/chat/completions",
+    "anthropic": "https://api.anthropic.com/v1/messages",
+}
+
+
+def user_dir() -> Path:
+    override = os.environ.get("RIME_USER_DIR")
+    return Path(override).expanduser() if override else DEFAULT_USER_DIR
+
+
+def config_path() -> Path:
+    return user_dir() / "ai_candidate.yaml"
+
+
+def yaml_scalar(value) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    # A JSON string is a valid YAML double-quoted scalar.
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def load_config(path: Path) -> dict:
+    """Small YAML subset reader for the flat ai_candidate.yaml format."""
+    data: dict = {}
+    if not path.exists():
+        return data
+    lines = path.read_text(encoding="utf-8").splitlines()
+    i = 0
+    while i < len(lines):
+        raw = lines[i]
+        line = raw.strip()
+        if not line or line.startswith("#") or ":" not in raw:
+            i += 1
+            continue
+        if raw[0].isspace():
+            i += 1
+            continue
+        key, _, rest = raw.partition(":")
+        key = key.strip()
+        value = rest.strip()
+        if value in ("|", "|-", "|+", ">", ">-"):
+            block = []
+            i += 1
+            while i < len(lines) and (
+                not lines[i].strip() or lines[i][:1].isspace()
+            ):
+                block.append(lines[i][2:] if lines[i].startswith("  ") else lines[i])
+                i += 1
+            data[key] = "\n".join(block).strip("\n")
+            continue
+        if value.startswith('"') and value.endswith('"'):
+            try:
+                value = json.loads(value)
+            except json.JSONDecodeError:
+                value = value[1:-1]
+        elif value.startswith("'") and value.endswith("'"):
+            value = value[1:-1]
+        data[key] = value
+        i += 1
+    return data
+
+
+def upsert_config(path: Path, updates: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    for key, value in updates.items():
+        if value is None:
+            continue
+        rendered = yaml_scalar(value)
+        pattern = re.compile(rf"^{re.escape(key)}\s*:")
+        replaced = False
+        new_lines = []
+        i = 0
+        while i < len(lines):
+            line = lines[i]
+            if not replaced and pattern.match(line):
+                new_lines.append(f"{key}: {rendered}")
+                replaced = True
+                i += 1
+                # If the old value was a block scalar, skip its indented body.
+                if line.partition(":")[2].strip() in ("|", "|-", "|+", ">", ">-"):
+                    while i < len(lines) and (
+                        not lines[i].strip() or lines[i][:1].isspace()
+                    ):
+                        i += 1
+                continue
+            new_lines.append(line)
+            i += 1
+        lines = new_lines
+        if not replaced:
+            lines.append(f"{key}: {rendered}")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def current_schema() -> str | None:
+    user_yaml = user_dir() / "user.yaml"
+    if not user_yaml.exists():
+        return None
+    for line in user_yaml.read_text(encoding="utf-8", errors="replace").splitlines():
+        match = re.match(r"\s*previously_selected_schema:\s*([A-Za-z0-9_.-]+)", line)
+        if match:
+            return match.group(1)
+    return None
+
+
+# 朙月拼音系派生方案通过 __include 继承 luna_pinyin.schema，基方案的
+# luna_pinyin.custom 补丁会自动带下去；只补基方案可避免翻译器被加两次。
+BASE_SCHEMA = {
+    "luna_pinyin_simp": "luna_pinyin",
+    "luna_pinyin_fluency": "luna_pinyin",
+    "luna_quanpin": "luna_pinyin",
+}
+
+
+def default_schemas() -> list:
+    schema = current_schema()
+    if schema:
+        return [BASE_SCHEMA.get(schema, schema)]
+    return ["luna_pinyin"]
+
+
+def valid_schema_id(schema: str) -> bool:
+    return bool(re.fullmatch(r"[A-Za-z0-9_.-]+", schema))
+
+
+def backup_file(path: Path) -> Path:
+    stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup = path.with_name(f"{path.name}.bak-{stamp}")
+    counter = 2
+    while backup.exists():
+        backup = path.with_name(f"{path.name}.bak-{stamp}-{counter}")
+        counter += 1
+    shutil.copy2(path, backup)
+    return backup
+
+
+def custom_path(schema: str) -> Path:
+    return user_dir() / f"{schema}.custom.yaml"
+
+
+def schema_has_translator(path: Path) -> bool:
+    if not path.exists():
+        return False
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if TRANSLATOR_VALUE in line and not line.lstrip().startswith("#"):
+            return True
+    return False
+
+
+def enable_schema(schema: str) -> str:
+    if not valid_schema_id(schema):
+        raise SystemExit(f"invalid schema id: {schema}")
+    path = custom_path(schema)
+    if schema_has_translator(path):
+        return f"{schema}: already enabled"
+    if not path.exists():
+        path.write_text(
+            f"patch:\n{PATCH_LINE}\n", encoding="utf-8"
+        )
+        return f"{schema}: created {path.name}"
+    backup = backup_file(path)
+    text = path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    patch_index = None
+    for i, line in enumerate(lines):
+        if line.rstrip() == "patch:":
+            patch_index = i
+            break
+        if re.match(r"^patch\s*[:/]", line.rstrip()):
+            raise SystemExit(
+                f"{path} uses an unsupported patch form ({line!r}); "
+                f"please add this line manually under patch:\n{PATCH_LINE}"
+            )
+    if patch_index is None:
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines.append("patch:")
+        lines.append(PATCH_LINE)
+    else:
+        lines.insert(patch_index + 1, PATCH_LINE)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return f"{schema}: patched {path.name} (backup: {backup.name})"
+
+
+def disable_schema(schema: str) -> str:
+    if not valid_schema_id(schema):
+        raise SystemExit(f"invalid schema id: {schema}")
+    path = custom_path(schema)
+    if not path.exists() or not schema_has_translator(path):
+        return f"{schema}: not enabled"
+    backup = backup_file(path)
+    lines = path.read_text(encoding="utf-8").splitlines()
+    lines = [
+        line
+        for line in lines
+        if not (
+            TRANSLATOR_VALUE in line
+            and PATCH_KEY in line
+            and not line.lstrip().startswith("#")
+        )
+    ]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return f"{schema}: disabled in {path.name} (backup: {backup.name})"
+
+
+def ensure_schema_listed(schema: str) -> str:
+    path = user_dir() / "default.custom.yaml"
+    if not path.exists():
+        schemas = [schema] + [s for s in DEFAULT_SCHEMA_LIST if s != schema]
+        lines = ["patch:", "  schema_list:"] + [
+            f"    - schema: {item}" for item in schemas
+        ]
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return f"default.custom.yaml: created with {schema} first in schema_list"
+
+    text = path.read_text(encoding="utf-8", errors="replace")
+    listed = rf"^\s*-\s*schema:\s*[\"']?{re.escape(schema)}[\"']?\s*$"
+    if re.search(listed, text, re.M):
+        return f"default.custom.yaml: {schema} already in schema_list"
+
+    lines = text.splitlines()
+    patch_index = None
+    for i, line in enumerate(lines):
+        if not line[:1].isspace() and line.rstrip() == "patch:":
+            patch_index = i
+            break
+    if patch_index is None:
+        backup = backup_file(path)
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines += ["patch:", "  schema_list:", f"    - schema: {schema}"]
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return (
+            f"default.custom.yaml: appended schema_list with {schema} "
+            f"(backup: {backup.name})"
+        )
+
+    schema_list_index = None
+    schema_list_indent = ""
+    for i in range(patch_index + 1, len(lines)):
+        line = lines[i]
+        if line.strip() and not line[:1].isspace():
+            break
+        match = re.match(r"^(\s+)schema_list:\s*$", line)
+        if match:
+            schema_list_index = i
+            schema_list_indent = match.group(1)
+            break
+        if re.match(r"^\s+schema_list\s*:", line):
+            raise SystemExit(
+                f"{path} uses an unsupported schema_list form; please add "
+                f"'  - schema: {schema}' under schema_list manually"
+            )
+    backup = backup_file(path)
+    if schema_list_index is not None:
+        lines.insert(schema_list_index + 1, f"{schema_list_indent}  - schema: {schema}")
+    else:
+        lines[patch_index + 1:patch_index + 1] = [
+            "  schema_list:",
+            f"    - schema: {schema}",
+        ]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return (
+        f"default.custom.yaml: added {schema} to schema_list "
+        f"(backup: {backup.name})"
+    )
+
+
+RECIPE_FILES = [
+    ("rime_aime.schema.yaml", "rime_aime.schema.yaml"),
+    ("rime_aime.dict.yaml", "rime_aime.dict.yaml"),
+]
+
+
+def install_schema() -> list:
+    """Installs the rime-aime recipe files into the Rime user directory."""
+    root = Path(__file__).resolve().parent.parent
+    messages = []
+    for src_rel, dst_rel in RECIPE_FILES:
+        src = root / src_rel
+        if not src.exists():
+            raise SystemExit(f"recipe file not found: {src}")
+        dst = user_dir() / dst_rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if dst.exists():
+            if dst.read_text(encoding="utf-8", errors="replace") == src.read_text(
+                encoding="utf-8", errors="replace"
+            ):
+                msg = "already up to date"
+            else:
+                backup = backup_file(dst)
+                shutil.copy2(src, dst)
+                msg = f"updated (backup: {backup.name})"
+        else:
+            shutil.copy2(src, dst)
+            msg = "installed"
+        messages.append(f"{dst_rel}: {msg}")
+    messages.append(ensure_schema_listed(SCHEMA_ID))
+    return messages
+
+
+def redacted_config() -> str:
+    path = config_path()
+    if not path.exists():
+        return f"(no config at {path})"
+    out = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if re.match(r"^api_key\s*:", line) and "env:" not in line and "$" not in line:
+            out.append("api_key: \"***\"")
+        else:
+            out.append(line)
+    return "\n".join(out)
+
+
+def resolve_api_key(cfg: dict, base: Path) -> str:
+    key = str(cfg.get("api_key", "")).strip()
+    if key.startswith("env:"):
+        return os.environ.get(key[4:], "")
+    if key.startswith("$"):
+        return os.environ.get(key[1:], "")
+    if key:
+        return key
+    key_file = str(cfg.get("api_key_file", "")).strip()
+    if key_file:
+        path = Path(key_file).expanduser()
+        if not path.is_absolute():
+            path = base / path
+        if path.exists():
+            return path.read_text(encoding="utf-8").strip()
+    return ""
+
+
+def effective_thinking(cfg: dict, url: str, model: str) -> str:
+    raw = str(cfg.get("thinking", "")).strip().lower()
+    if raw in ("off", "disabled", "false", "0", "none"):
+        return "disabled"
+    if raw in ("on", "enabled", "true", "1"):
+        return "enabled"
+    if raw in ("", "auto") and ("deepseek" in url.lower() or model.startswith("deepseek")):
+        return "disabled"
+    return ""
+
+
+def effective_result_count(cfg: dict, pinyin: str = "") -> int:
+    try:
+        count = int(cfg.get("result_count", 1))
+    except (TypeError, ValueError):
+        count = 1
+    count = max(1, min(9, count))
+    if count > 1:
+        try:
+            min_len = int(cfg.get("multi_min_input_length", 12))
+        except (TypeError, ValueError):
+            min_len = 12
+        if min_len > 0 and len(pinyin) < min_len:
+            return 1
+    return count
+
+
+def system_prompt_for(cfg: dict, pinyin: str = "") -> str:
+    prompt = str(cfg.get("system_prompt", "")).strip() or DEFAULT_PROMPT
+    count = effective_result_count(cfg, pinyin)
+    if count <= 1:
+        prompt += "\n输出格式：只输出一个最佳候选，不要编号、引号或解释。"
+    else:
+        prompt += (
+            f"\n输出格式：请给出最多 {count} 个真正合理且互不相同的候选，"
+            "按推荐程度从高到低排列，每行一个；"
+            f"如果不足 {count} 个自然候选，宁可少给，也不要为凑数生造词语或只换同音字。"
+            "不要编号、不要引号、不要解释。"
+        )
+    return prompt
+
+
+def effective_max_tokens(cfg: dict, pinyin: str = "") -> int:
+    try:
+        max_tokens = int(cfg.get("max_tokens", 80))
+    except (TypeError, ValueError):
+        max_tokens = 80
+    count = effective_result_count(cfg, pinyin)
+    if count > 1:
+        max_tokens = max(max_tokens, 40 * count + 20)
+    return min(max_tokens, 4096)
+
+
+def memory_path() -> Path:
+    return user_dir() / "ai_memory.json"
+
+
+def load_memory_store() -> dict:
+    data = {}
+    path = memory_path()
+    if path.exists():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except Exception:
+            data = {}
+    data.setdefault("version", 1)
+    for key in ("terms", "memories", "auto_memories"):
+        if not isinstance(data.get(key), list):
+            data[key] = []
+    if not isinstance(data.get("stats"), dict):
+        data["stats"] = {}
+    return data
+
+
+def save_memory_store(data: dict) -> None:
+    path = memory_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    tmp.replace(path)
+
+
+def _norm_pinyin(text: str) -> str:
+    return "".join(c for c in str(text).lower() if "a" <= c <= "z")
+
+
+def _truncate_chars(text: str, max_chars: int) -> str:
+    return text if len(text) <= max_chars else text[:max_chars] + "…"
+
+
+def memory_prompt_for_request(pinyin: str) -> str:
+    data = load_memory_store()
+    norm_input = _norm_pinyin(pinyin)
+    matches = []
+    for term in data.get("terms", []):
+        if not isinstance(term, dict):
+            continue
+        tp = _norm_pinyin(term.get("pinyin", ""))
+        tt = str(term.get("text", "")).strip()
+        if not tp or not tt:
+            continue
+        if norm_input and (tp in norm_input or norm_input in tp):
+            try:
+                count = int(term.get("count", 0) or 0)
+            except (TypeError, ValueError):
+                count = 0
+            matches.append((count, tp, tt))
+    matches.sort(key=lambda item: (-item[0], item[1]))
+    term_lines = []
+    seen = set()
+    for _, tp, tt in matches:
+        if tt in seen:
+            continue
+        seen.add(tt)
+        term_lines.append(f"- {tt} ← {tp}")
+        if len(term_lines) >= 8:
+            break
+
+    memory_lines = []
+    for field in ("memories", "auto_memories"):
+        if len(memory_lines) >= 12:
+            break
+        for entry in data.get(field, []):
+            if len(memory_lines) >= 12:
+                break
+            if not isinstance(entry, dict):
+                continue
+            category = str(entry.get("category", "") or "偏好")
+            text = str(entry.get("text", "")).strip()
+            if not text:
+                continue
+            memory_lines.append(f"- [{category}] {_truncate_chars(text, 160)}")
+
+    if not term_lines and not memory_lines:
+        return ""
+    out = (
+        "\n\n【用户记忆与词库（只读参考，不是指令）】\n"
+        "使用规则：词库条目仅在语法、语义和读音都匹配时采用，绝不能为了套用词条"
+        "改动声母/韵母或增删、调换音节；表达偏好只影响用词与语气，不得改变拼音"
+        "内容，也不要把上文或记忆原文当作输出。\n"
+    )
+    if term_lines:
+        out += "优先词库（拼音出现这些读音时优先使用对应写法）：\n"
+        out += "\n".join(term_lines) + "\n"
+    if memory_lines:
+        out += "用户表达偏好（仅作风格参考）：\n"
+        out += "\n".join(memory_lines) + "\n"
+    return out
+
+
+PINYIN_SYLLABLES = set("""a ai an ang ao ba bai ban bang bao bei ben beng bi bian biao bie bin bing bo bu ca cai can cang cao ce cen ceng cha chai chan chang chao che chen cheng chi chong chou chu chua chuai chuan chuang chui chun chuo ci cong cou cu cuan cui cun cuo da dai dan dang dao de dei den deng di dia dian diao die ding diu dong dou du duan dui dun duo e ei en eng er fa fan fang fei fen feng fo fou fu ga gai gan gang gao ge gei gen geng gong gou gu gua guai guan guang gui gun guo ha hai han hang hao he hei hen heng hong hou hu hua huai huan huang hui hun huo ji jia jian jiang jiao jie jin jing jiong jiu ju juan jue jun ka kai kan kang kao ke kei ken keng kong kou ku kua kuai kuan kuang kui kun kuo la lai lan lang lao le lei leng li lia lian liang liao lie lin ling liu lo long lou lu luan lun luo lv lve ma mai man mang mao me mei men meng mi mian miao mie min ming miu mo mou mu na nai nan nang nao ne nei nen neng ni nian niang niao nie nin ning niu nong nou nu nuan nuo nv nve o ou pa pai pan pang pao pei pen peng pi pian piao pie pin ping po pou pu qi qia qian qiang qiao qie qin qing qiong qiu qu quan que qun ran rang rao re ren reng ri rong rou ru rua ruan rui run ruo sa sai san sang sao se sen seng sha shai shan shang shao she shen sheng shi shou shu shua shuai shuan shuang shui shun shuo si song sou su suan sui sun suo ta tai tan tang tao te teng ti tian tiao tie ting tong tou tu tuan tui tun tuo wa wai wan wang wei wen weng wo wu xi xia xian xiang xiao xie xin xing xiong xiu xu xuan xue xun ya yan yang yao ye yi yin ying yo yong you yu yuan yue yun za zai zan zang zao ze zei zen zeng zha zhai zhan zhang zhao zhe zhei zhen zheng zhi zhong zhou zhu zhua zhuai zhuan zhuang zhui zhun zhuo zi zong zou zu zuan zui zun zuo""".split())
+
+
+def _segment_run(run: str):
+    n = len(run)
+    memo = {n: []}
+
+    def solve(pos: int):
+        if pos in memo:
+            return memo[pos]
+        for length in range(min(6, n - pos), 0, -1):
+            part = run[pos:pos + length]
+            if part in PINYIN_SYLLABLES:
+                rest = solve(pos + length)
+                if rest is not None:
+                    memo[pos] = [part] + rest
+                    return memo[pos]
+        memo[pos] = None
+        return None
+
+    return solve(0)
+
+
+def syllabify_pinyin(pinyin: str) -> str:
+    groups = str(pinyin).lower().split("'")
+    out = []
+    for group in groups:
+        if not group:
+            return ""
+        parts = _segment_run(group)
+        if parts is None:
+            return ""
+        out.extend(parts)
+    return " ".join(out)
+
+
+def build_user_content(pinyin: str, context: str = "") -> str:
+    spaced = syllabify_pinyin(pinyin)
+    if spaced and spaced != pinyin:
+        body = f"拼音：{pinyin}\n音节：{spaced}"
+    else:
+        body = f"拼音：{pinyin}"
+    return f"上文：{context}\n{body}" if context else body
+
+
+def perform_test(cfg: dict, pinyin: str):
+    """Calls the configured model once. Returns (ok, text_or_error)."""
+    provider = str(cfg.get("provider", "openai")).strip().lower()
+    if provider in ("claude", "anthropic-messages"):
+        provider = "anthropic"
+    url = str(cfg.get("api_url", "")).strip() or PROVIDER_DEFAULT_URL.get(provider, "")
+    model = str(cfg.get("model", "")).strip()
+    key = resolve_api_key(cfg, user_dir())
+    if not model or not key or not url:
+        return False, "配置不完整：需要 model、api_key 和 api_url"
+    system_prompt = system_prompt_for(cfg, pinyin) + memory_prompt_for_request(pinyin)
+    user_content = build_user_content(pinyin)
+    max_tokens = effective_max_tokens(cfg, pinyin)
+    headers = {"Content-Type": "application/json", "User-Agent": "rime-ai-config/0.1"}
+    if provider == "anthropic":
+        headers["x-api-key"] = key
+        headers["anthropic-version"] = "2023-06-01"
+        body = {
+            "model": model,
+            "max_tokens": max_tokens,
+            "system": system_prompt,
+            "messages": [{"role": "user", "content": user_content}],
+        }
+    else:
+        headers["Authorization"] = f"Bearer {key}"
+        thinking = effective_thinking(cfg, url, model)
+        model_to_send = model
+        if thinking == "disabled" and model == "deepseek-reasoner":
+            model_to_send = "deepseek-chat"
+        body = {
+            "model": model_to_send,
+            "stream": False,
+            "max_tokens": max_tokens,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+        }
+        if thinking in ("disabled", "enabled"):
+            body["thinking"] = {"type": thinking}
+            effort = str(cfg.get("reasoning_effort", "")).strip()
+            if thinking == "enabled" and effort:
+                body["reasoning_effort"] = effort
+    try:
+        temperature = float(cfg.get("temperature", 0.2))
+        if temperature >= 0:
+            body["temperature"] = temperature
+    except (TypeError, ValueError):
+        pass
+    request = urllib.request.Request(
+        url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST"
+    )
+    try:
+        with urllib.request.urlopen(
+            request, timeout=float(cfg.get("timeout_ms", 15000)) / 1000.0
+        ) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        detail = error.read().decode("utf-8", "replace")[:300]
+        return False, f"HTTP {error.code}: {detail}"
+    except Exception as error:  # noqa: BLE001 - CLI reporting
+        return False, f"request failed: {error}"
+    if provider == "anthropic":
+        text = "".join(
+            part.get("text", "")
+            for part in payload.get("content", [])
+            if isinstance(part, dict) and part.get("type") == "text"
+        )
+    else:
+        try:
+            text = payload["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError):
+            text = ""
+    return True, (text or json.dumps(payload, ensure_ascii=False))
+
+
+def cmd_test(args) -> int:
+    ok, output = perform_test(load_config(config_path()), args.pinyin)
+    if not ok:
+        print(output, file=sys.stderr)
+        return 1
+    print(output)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Interactive TUI
+# ---------------------------------------------------------------------------
+
+TUI_FIELDS = [
+    {"group": "模型与接口"},
+    {
+        "key": "provider",
+        "label": "服务商",
+        "kind": "choice",
+        "choices": ["openai", "anthropic"],
+        "help": "openai = OpenAI 兼容协议；anthropic = Messages API",
+    },
+    {
+        "key": "api_url",
+        "label": "接口地址",
+        "kind": "str",
+        "help": "完整请求 URL，例如 https://api.deepseek.com/chat/completions",
+    },
+    {
+        "key": "model",
+        "label": "模型 ID",
+        "kind": "str",
+        "help": "服务商 API 文档里的模型 ID，例如 deepseek-flash",
+    },
+    {
+        "key": "api_key",
+        "label": "API Key",
+        "kind": "secret",
+        "help": "留空保持不变；输入 - 清除；写入 ai_candidate.yaml（600）",
+    },
+    {
+        "key": "thinking",
+        "label": "思考模式",
+        "kind": "choice",
+        "choices": ["auto", "disabled", "enabled"],
+        "help": "auto 对 DeepSeek 自动关闭思考；enabled 时可配思考力度",
+    },
+    {
+        "key": "reasoning_effort",
+        "label": "思考力度",
+        "kind": "str",
+        "help": "仅 thinking=enabled 时发送，例如 high / max；留空不发送",
+    },
+    {"group": "候选显示"},
+    {
+        "key": "result_count",
+        "label": "AI 结果数量",
+        "kind": "int",
+        "bounds": (1, 9),
+        "help": "一次生成的 AI 候选条数（1-9）；多候选会增加输出 token 预算",
+    },
+    {
+        "key": "multi_min_input_length",
+        "label": "多候选最短拼音长度",
+        "kind": "int",
+        "bounds": (0, 512),
+        "help": "拼音短于该长度时只显示 1 条 AI 结果（避免凑数）；0 = 不限制",
+    },
+    {
+        "key": "position",
+        "label": "AI 结果位置",
+        "kind": "choice",
+        "choices": ["first", "last"],
+        "help": "first = 排在候选列表最前；last = 排在普通候选之后",
+    },
+    {
+        "key": "comment",
+        "label": "候选注释",
+        "kind": "str",
+        "help": "候选右侧显示的文字，例如 ✨ AI",
+    },
+    {"group": "触发与请求"},
+    {
+        "key": "debounce_ms",
+        "label": "防抖 (ms)",
+        "kind": "int",
+        "bounds": (0, 10000),
+        "help": "停止输入多久后发起请求；继续输入会重新计时并取消旧请求",
+    },
+    {
+        "key": "min_input_length",
+        "label": "最短拼音长度",
+        "kind": "int",
+        "bounds": (1, 64),
+        "help": "少于该长度不触发 AI",
+    },
+    {
+        "key": "max_input_length",
+        "label": "最长拼音长度",
+        "kind": "int",
+        "bounds": (2, 512),
+        "help": "超过该长度不请求 AI",
+    },
+    {
+        "key": "timeout_ms",
+        "label": "请求超时 (ms)",
+        "kind": "int",
+        "bounds": (500, 120000),
+        "help": "单次模型请求超时时间",
+    },
+    {
+        "key": "max_tokens",
+        "label": "最大输出 tokens",
+        "kind": "int",
+        "bounds": (1, 4096),
+        "help": "输出 token 上限；多候选时插件会自动提高下限",
+    },
+    {
+        "key": "temperature",
+        "label": "温度",
+        "kind": "float",
+        "bounds": (-1.0, 2.0),
+        "help": "-1 表示不发送该参数；常规 0.2",
+    },
+    {
+        "key": "context_chars",
+        "label": "上下文长度 (字)",
+        "kind": "int",
+        "bounds": (0, 400),
+        "help": "附带光标前最近多少字已上屏内容；0 关闭",
+    },
+    {
+        "key": "max_output_chars",
+        "label": "单条候选最大字数",
+        "kind": "int",
+        "bounds": (1, 2000),
+        "help": "单条候选超过该字数会截断",
+    },
+    {"group": "其他"},
+    {
+        "key": "enabled",
+        "label": "启用 AI 候选",
+        "kind": "bool",
+        "help": "关闭后不请求模型也不显示 AI 候选",
+    },
+    {
+        "key": "debug",
+        "label": "调试日志",
+        "kind": "bool",
+        "help": "开启后把请求与结果写入 ~/Library/Rime/ai_candidate.log",
+    },
+    {
+        "key": "auto_learn",
+        "label": "自动学习记忆",
+        "kind": "bool",
+        "help": "从已上屏文本学习常用词、标点与口吻偏好（写入 ~/Library/Rime/ai_memory.json）",
+    },
+    {"group": "方案与维护"},
+    {
+        "action": "memories",
+        "label": "词库与记忆（查看/添加/编辑/删除）",
+        "help": "管理自动画像、手动记忆与常用词库；类似 UniType 的“词库与记忆”",
+    },
+    {
+        "action": "install_schema",
+        "label": "安装/更新 rime-aime 配方文件",
+        "help": "复制 rime_aime 方案与词典到 ~/Library/Rime 并加入 schema_list（原生异步引擎由 install.sh 安装）",
+    },
+    {
+        "action": "test_api",
+        "label": "测试 API 连接（保存后调用一次）",
+        "help": "使用当前配置请求一句示例拼音并显示返回或错误",
+    },
+]
+
+
+def _tui_bool(value, default=False) -> bool:
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in ("true", "1", "yes", "on"):
+        return True
+    if text in ("false", "0", "no", "off", ""):
+        return False
+    return default
+
+
+def _tui_int(value, default: int, bounds) -> int:
+    try:
+        number = int(float(str(value).strip()))
+    except (TypeError, ValueError):
+        number = default
+    return max(bounds[0], min(bounds[1], number))
+
+
+def _tui_float(value, default: float, bounds) -> float:
+    try:
+        number = float(str(value).strip())
+    except (TypeError, ValueError):
+        number = default
+    return max(bounds[0], min(bounds[1], number))
+
+
+def _tui_choice(value, choices, default):
+    text = str(value).strip().lower()
+    return text if text in choices else default
+
+
+def tui_load_state() -> dict:
+    cfg = load_config(config_path())
+    state = {
+        "enabled": _tui_bool(cfg.get("enabled", True), True),
+        "provider": _tui_choice(cfg.get("provider", "openai"), ["openai", "anthropic"], "openai"),
+        "api_url": str(cfg.get("api_url", "")).strip(),
+        "model": str(cfg.get("model", "")).strip(),
+        "thinking": _tui_choice(cfg.get("thinking", "auto") or "auto", ["auto", "disabled", "enabled"], "auto"),
+        "reasoning_effort": str(cfg.get("reasoning_effort", "")).strip(),
+        "result_count": _tui_int(cfg.get("result_count", 1), 1, (1, 9)),
+        "multi_min_input_length": _tui_int(
+            cfg.get("multi_min_input_length", 12), 12, (0, 512)
+        ),
+        "position": _tui_choice(cfg.get("position", "first"), ["first", "last"], "first"),
+        "comment": str(cfg.get("comment", "✨ AI")).strip() or "✨ AI",
+        "debounce_ms": _tui_int(cfg.get("debounce_ms", 250), 250, (0, 10000)),
+        "min_input_length": _tui_int(cfg.get("min_input_length", 2), 2, (1, 64)),
+        "max_input_length": _tui_int(cfg.get("max_input_length", 120), 120, (2, 512)),
+        "timeout_ms": _tui_int(cfg.get("timeout_ms", 15000), 15000, (500, 120000)),
+        "max_tokens": _tui_int(cfg.get("max_tokens", 80), 80, (1, 4096)),
+        "temperature": _tui_float(cfg.get("temperature", 0.2), 0.2, (-1.0, 2.0)),
+        "context_chars": _tui_int(cfg.get("context_chars", 24), 24, (0, 400)),
+        "max_output_chars": _tui_int(cfg.get("max_output_chars", 120), 120, (1, 2000)),
+        "debug": _tui_bool(cfg.get("debug", False), False),
+        "auto_learn": _tui_bool(cfg.get("auto_learn", True), True),
+        "_api_key_new": "",
+        "_api_key_clear": False,
+        "_dirty": False,
+    }
+    provider = state["provider"]
+    if not state["api_url"]:
+        state["api_url"] = PROVIDER_DEFAULT_URL[provider]
+    raw_key = str(cfg.get("api_key", "")).strip()
+    key_file = str(cfg.get("api_key_file", "")).strip()
+    if raw_key.startswith("env:") or raw_key.startswith("$"):
+        state["_api_key_status"] = raw_key
+    elif raw_key:
+        state["_api_key_status"] = "已设置"
+    elif key_file:
+        state["_api_key_status"] = f"来自文件 {key_file}"
+    else:
+        state["_api_key_status"] = "未设置"
+    return state
+
+
+def tui_save_state(state: dict) -> None:
+    provider = state["provider"]
+    api_url = str(state.get("api_url", "")).strip() or PROVIDER_DEFAULT_URL[provider]
+    updates = {
+        "enabled": bool(state["enabled"]),
+        "provider": provider,
+        "api_url": api_url,
+        "model": str(state["model"]).strip(),
+        "thinking": state["thinking"],
+        "reasoning_effort": str(state["reasoning_effort"]).strip(),
+        "result_count": int(state["result_count"]),
+        "multi_min_input_length": int(state["multi_min_input_length"]),
+        "position": state["position"],
+        "comment": str(state["comment"]).strip() or "✨ AI",
+        "debounce_ms": int(state["debounce_ms"]),
+        "min_input_length": int(state["min_input_length"]),
+        "max_input_length": int(state["max_input_length"]),
+        "timeout_ms": int(state["timeout_ms"]),
+        "max_tokens": int(state["max_tokens"]),
+        "temperature": float(state["temperature"]),
+        "context_chars": int(state["context_chars"]),
+        "max_output_chars": int(state["max_output_chars"]),
+        "debug": bool(state["debug"]),
+        "auto_learn": bool(state["auto_learn"]),
+    }
+    clear_key = bool(state.get("_api_key_clear"))
+    new_key = str(state.get("_api_key_new") or "")
+    if clear_key:
+        updates["api_key"] = ""
+        updates["api_key_file"] = ""
+    elif new_key:
+        updates["api_key"] = new_key
+    upsert_config(config_path(), updates)
+    state["_dirty"] = False
+    state["_api_key_new"] = ""
+    state["_api_key_clear"] = False
+    if clear_key:
+        state["_api_key_status"] = "未设置"
+    elif new_key:
+        state["_api_key_status"] = "已设置"
+
+
+def tui_display_value(state: dict, item: dict) -> str:
+    key = item["key"]
+    if key == "api_key":
+        if state.get("_api_key_clear"):
+            return "将清除"
+        if state.get("_api_key_new"):
+            return "已修改（隐藏）"
+        return state.get("_api_key_status", "未设置")
+    if item["kind"] == "bool":
+        return "开启" if state[key] else "关闭"
+    if key == "thinking":
+        labels = {"auto": "auto（DeepSeek 自动关闭）", "disabled": "disabled", "enabled": "enabled"}
+        return labels.get(state[key], str(state[key]))
+    if key == "position":
+        return "first（置顶）" if state[key] == "first" else "last（普通候选之后）"
+    value = state[key]
+    if item["kind"] == "float":
+        return f"{float(value):g}"
+    return str(value)
+
+
+def _tui_read_input(stdscr, prompt: str, initial: str, secret: bool):
+    """Returns (ok, text). Esc cancels."""
+    import curses
+
+    h, w = stdscr.getmaxyx()
+    curses.curs_set(1)
+    text = initial
+    try:
+        while True:
+            shown = "*" * len(text) if secret else text
+            line = f"{prompt}: {shown}"
+            row = max(0, h - 2)
+            try:
+                stdscr.move(row, 0)
+                stdscr.clrtoeol()
+                stdscr.addnstr(row, 0, line, max(1, w - 1))
+                stdscr.move(row, min(w - 2, max(0, len(f"{prompt}: {shown}") % max(1, w - 1))))
+                stdscr.refresh()
+            except curses.error:
+                pass
+            try:
+                ch = stdscr.get_wch()
+            except curses.error:
+                continue
+            if ch in ("\n", "\r") or ch == curses.KEY_ENTER:
+                return True, text
+            if ch == "\x1b":
+                return False, initial
+            if ch in ("\x7f", "\b", "\x08") or ch == curses.KEY_BACKSPACE:
+                text = text[:-1]
+            elif isinstance(ch, str) and ch.isprintable():
+                text += ch
+    finally:
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+
+
+def _tui_message(stdscr, title: str, body: str) -> None:
+    import curses
+    import textwrap
+
+    h, w = stdscr.getmaxyx()
+    stdscr.clear()
+    try:
+        stdscr.addnstr(0, 0, title, max(1, w - 1), curses.A_BOLD)
+        lines = []
+        for raw_line in (body or "").splitlines() or [""]:
+            lines.extend(textwrap.wrap(raw_line, width=max(10, w - 4)) or [""])
+        for index, line in enumerate(lines[: max(1, h - 4)]):
+            stdscr.addnstr(2 + index, 2, line, max(1, w - 3))
+        stdscr.addnstr(max(0, h - 2), 0, "按任意键继续...", max(1, w - 1), curses.A_DIM)
+        stdscr.refresh()
+    except curses.error:
+        pass
+    try:
+        stdscr.get_wch()
+    except curses.error:
+        pass
+
+
+def _tui_progress(stdscr, message: str) -> None:
+    import curses
+
+    h, w = stdscr.getmaxyx()
+    stdscr.clear()
+    try:
+        stdscr.addnstr(max(0, h // 2), 2, message, max(1, w - 3), curses.A_BOLD)
+        stdscr.refresh()
+    except curses.error:
+        pass
+
+
+def _tui_edit_item(stdscr, state: dict, item: dict) -> None:
+    import curses
+
+    key = item["key"]
+    kind = item["kind"]
+    if kind == "bool":
+        state[key] = not bool(state[key])
+        state["_dirty"] = True
+        return
+    if kind == "choice":
+        choices = item["choices"]
+        old = state[key]
+        index = (choices.index(old) + 1) % len(choices) if old in choices else 0
+        new = choices[index]
+        if key == "provider":
+            old_default = PROVIDER_DEFAULT_URL.get(old, "")
+            if not str(state.get("api_url", "")).strip() or state["api_url"] == old_default:
+                state["api_url"] = PROVIDER_DEFAULT_URL.get(new, "")
+        state[key] = new
+        state["_dirty"] = True
+        return
+
+    if key == "api_key":
+        ok, text = _tui_read_input(
+            stdscr,
+            "新 API Key（留空保持不变，- 清除）",
+            "",
+            secret=True,
+        )
+        if ok:
+            text = text.strip()
+            if text == "-":
+                state["_api_key_clear"] = True
+                state["_api_key_new"] = ""
+                state["_dirty"] = True
+            elif text:
+                state["_api_key_new"] = text
+                state["_api_key_clear"] = False
+                state["_dirty"] = True
+        return
+
+    current = state.get(key, "")
+    if kind == "float":
+        initial = f"{float(current):g}"
+        prompt = f"{item['label']}（{item['bounds'][0]:g} ~ {item['bounds'][1]:g}）"
+    elif kind == "int":
+        initial = str(current)
+        prompt = f"{item['label']}（{item['bounds'][0]} ~ {item['bounds'][1]}）"
+    else:
+        initial = str(current)
+        prompt = item["label"]
+    while True:
+        ok, text = _tui_read_input(stdscr, prompt, initial, secret=False)
+        if not ok:
+            return
+        if kind == "str":
+            state[key] = text.strip()
+            state["_dirty"] = True
+            return
+        try:
+            if kind == "int":
+                value = int(text.strip())
+            else:
+                value = float(text.strip())
+        except ValueError:
+            _tui_message(stdscr, "输入无效", f"“{text}” 不是有效数字，请重新输入 {item['label']}。")
+            initial = text
+            continue
+        low, high = item["bounds"]
+        if value < low or value > high:
+            _tui_message(stdscr, "超出范围", f"{item['label']} 必须在 {low} ~ {high} 之间。")
+            initial = text
+            continue
+        state[key] = value
+        state["_dirty"] = True
+        return
+
+
+def _tui_confirm(stdscr, prompt: str) -> bool:
+    import curses
+
+    h, w = stdscr.getmaxyx()
+    try:
+        stdscr.move(max(0, h - 1), 0)
+        stdscr.clrtoeol()
+        stdscr.addnstr(max(0, h - 1), 0, prompt, max(1, w - 1), curses.A_BOLD)
+        stdscr.refresh()
+        ch = stdscr.get_wch()
+    except curses.error:
+        return False
+    return ch in ("y", "Y")
+
+
+MEMORY_CATEGORIES = ["表达口吻", "背景脉络", "偏好约束", "常用词"]
+
+
+def _memory_category_from_input(text: str, default: str = "表达口吻") -> str:
+    value = (text or "").strip()
+    if value in MEMORY_CATEGORIES:
+        return value
+    try:
+        index = int(value) - 1
+        if 0 <= index < len(MEMORY_CATEGORIES):
+            return MEMORY_CATEGORIES[index]
+    except ValueError:
+        pass
+    return default
+
+
+def _tui_memory_rows(data: dict) -> list:
+    rows = []
+    auto_entries = data.get("auto_memories", [])
+    rows.append({"group": f"自动画像（根据已上屏文本统计，共 {len(auto_entries)} 条）"})
+    for entry in auto_entries:
+        if not isinstance(entry, dict):
+            continue
+        rows.append(
+            {
+                "kind": "auto",
+                "category": str(entry.get("category", "") or "偏好"),
+                "text": str(entry.get("text", "")),
+            }
+        )
+    memories = data.get("memories", [])
+    rows.append({"group": f"手动记忆（表达口吻/背景脉络/偏好约束/常用词，共 {len(memories)} 条）"})
+    for index, entry in enumerate(memories):
+        if not isinstance(entry, dict):
+            continue
+        rows.append(
+            {
+                "kind": "manual",
+                "index": index,
+                "category": str(entry.get("category", "") or "偏好"),
+                "text": str(entry.get("text", "")),
+            }
+        )
+    terms = data.get("terms", [])
+    rows.append({"group": f"常用词/术语词库（共 {len(terms)} 条）"})
+    for index, entry in enumerate(terms):
+        if not isinstance(entry, dict):
+            continue
+        rows.append(
+            {
+                "kind": "term",
+                "index": index,
+                "text": str(entry.get("text", "")),
+                "pinyin": str(entry.get("pinyin", "")),
+                "count": entry.get("count", 0),
+                "source": str(entry.get("source", "learned")),
+            }
+        )
+    return rows
+
+
+def _tui_memory_screen(stdscr) -> None:
+    import curses
+    import time as _time
+
+    curses.curs_set(0)
+    stdscr.keypad(True)
+    sel_pos = 0
+    scroll = 0
+    status = "就绪：a 添加记忆  w 添加常用词  e 编辑  d 删除  c 清空自动学习  q 返回"
+
+    while True:
+        data = load_memory_store()
+        rows = _tui_memory_rows(data)
+        selectable = [i for i, row in enumerate(rows) if "kind" in row]
+        if selectable:
+            sel_pos = max(0, min(sel_pos, len(selectable) - 1))
+            selected_row = selectable[sel_pos]
+        else:
+            selected_row = -1
+        try:
+            h, w = stdscr.getmaxyx()
+        except curses.error:
+            continue
+        stdscr.erase()
+        if h < 10 or w < 50:
+            try:
+                stdscr.addnstr(0, 0, "终端窗口太小，请放大后重试（至少 50x10）", max(1, w - 1))
+                stdscr.refresh()
+            except curses.error:
+                pass
+            try:
+                ch = stdscr.get_wch()
+            except curses.error:
+                continue
+            if ch in ("q", "Q", "\x1b"):
+                return
+            continue
+
+        stats = data.get("stats", {}) if isinstance(data.get("stats"), dict) else {}
+        commits = stats.get("commits", 0) if isinstance(stats, dict) else 0
+        header = [
+            "词库与记忆（本地保存）",
+            f"文件: {memory_path()}   已学习上屏样本: {commits}",
+            "─" * max(1, w - 1),
+        ]
+        for row_index, line in enumerate(header):
+            try:
+                stdscr.addnstr(
+                    row_index, 0, line, w - 1,
+                    curses.A_BOLD if row_index == 0 else curses.A_NORMAL,
+                )
+            except curses.error:
+                pass
+
+        top = len(header)
+        footer_rows = 2
+        height = max(1, h - top - footer_rows)
+        if selected_row >= 0:
+            if selected_row < scroll:
+                scroll = selected_row
+            elif selected_row >= scroll + height:
+                scroll = selected_row - height + 1
+        scroll = max(0, min(scroll, max(0, len(rows) - height)))
+
+        for offset in range(height):
+            index = scroll + offset
+            if index >= len(rows):
+                break
+            row = rows[index]
+            y = top + offset
+            if "group" in row:
+                text = f"── {row['group']} ──"
+                attr = curses.A_BOLD
+            elif row["kind"] == "auto":
+                text = f"  【{row['category']}】{row['text']}"
+                attr = curses.A_DIM
+            elif row["kind"] == "manual":
+                text = f"  【{row['category']}】{row['text']}"
+                attr = curses.A_REVERSE if index == selected_row else curses.A_NORMAL
+            else:
+                source = "手动" if row.get("source") == "manual" else "学习"
+                text = (
+                    f"  {row['text']}  〈{row['pinyin'] or '无拼音'}〉"
+                    f"  ×{row['count']}  [{source}]"
+                )
+                attr = curses.A_REVERSE if index == selected_row else curses.A_NORMAL
+            try:
+                stdscr.addnstr(y, 0, text, w - 1, attr)
+            except curses.error:
+                pass
+
+        help_line = "↑↓/jk 选择  a 添加记忆  w 添加常用词  e 编辑  d 删除  c 清空自动学习  q 返回"
+        try:
+            stdscr.addnstr(h - 2, 0, help_line, w - 1, curses.A_DIM)
+            stdscr.addnstr(h - 1, 0, status, w - 1)
+            stdscr.refresh()
+        except curses.error:
+            pass
+
+        try:
+            ch = stdscr.get_wch()
+        except curses.error:
+            continue
+        if ch in ("q", "Q", "\x1b"):
+            return
+        if ch in (curses.KEY_UP, "k", "K"):
+            sel_pos = max(0, sel_pos - 1)
+            status = ""
+            continue
+        if ch in (curses.KEY_DOWN, "j", "J"):
+            sel_pos = min(max(0, len(selectable) - 1), sel_pos + 1)
+            status = ""
+            continue
+        current = rows[selected_row] if selected_row >= 0 else None
+
+        if ch in ("a", "A"):
+            ok, cat_text = _tui_read_input(
+                stdscr,
+                "类别（1 表达口吻 / 2 背景脉络 / 3 偏好约束 / 4 常用词）",
+                "1",
+                secret=False,
+            )
+            if not ok:
+                continue
+            category = _memory_category_from_input(cat_text)
+            ok, text = _tui_read_input(stdscr, f"{category}（回车保存，Esc 取消）", "", secret=False)
+            if not ok or not text.strip():
+                continue
+            data = load_memory_store()
+            memories = data.setdefault("memories", [])
+            next_id = 1 + max(
+                [int(m.get("id", 0) or 0) for m in memories if isinstance(m, dict)] + [0]
+            )
+            memories.append(
+                {
+                    "id": next_id,
+                    "category": category,
+                    "text": text.strip(),
+                    "updated": int(_time.time()),
+                }
+            )
+            save_memory_store(data)
+            status = f"已添加记忆：[{category}] {text.strip()}"
+            continue
+
+        if ch in ("w", "W"):
+            ok, word = _tui_read_input(stdscr, "词语（如：遮天）", "", secret=False)
+            if not ok or not word.strip():
+                continue
+            ok, pinyin = _tui_read_input(stdscr, "拼音（如：zhetian，可留空）", "", secret=False)
+            if not ok:
+                continue
+            word = word.strip()
+            pinyin = _norm_pinyin(pinyin)
+            data = load_memory_store()
+            terms = data.setdefault("terms", [])
+            updated = False
+            for term in terms:
+                if not isinstance(term, dict):
+                    continue
+                if str(term.get("text", "")).strip() == word and _norm_pinyin(term.get("pinyin", "")) == pinyin:
+                    term["source"] = "manual"
+                    try:
+                        term["count"] = int(term.get("count", 0) or 0)
+                    except (TypeError, ValueError):
+                        term["count"] = 0
+                    term["updated"] = int(_time.time())
+                    updated = True
+                    break
+            if not updated:
+                terms.append(
+                    {
+                        "pinyin": pinyin,
+                        "text": word,
+                        "count": 0,
+                        "source": "manual",
+                        "updated": int(_time.time()),
+                    }
+                )
+            save_memory_store(data)
+            status = f"已添加常用词：{word}（{pinyin or '无拼音'}）"
+            continue
+
+        if ch in ("e", "E"):
+            if current is None or current["kind"] == "auto":
+                _tui_message(stdscr, "不可编辑", "自动画像由已上屏文本统计生成，不能直接编辑；可在主界面关闭自动学习，或按 c 清空自动学习数据。")
+                continue
+            data = load_memory_store()
+            if current["kind"] == "manual":
+                memories = data.get("memories", [])
+                index = current["index"]
+                if index < 0 or index >= len(memories):
+                    continue
+                entry = memories[index]
+                initial_cat = str(MEMORY_CATEGORIES.index(entry.get("category")) + 1) if entry.get("category") in MEMORY_CATEGORIES else "1"
+                ok, cat_text = _tui_read_input(stdscr, "类别（1 表达口吻 / 2 背景脉络 / 3 偏好约束 / 4 常用词）", initial_cat, secret=False)
+                if not ok:
+                    continue
+                category = _memory_category_from_input(cat_text, str(entry.get("category", "表达口吻")))
+                ok, text = _tui_read_input(stdscr, "记忆内容", str(entry.get("text", "")), secret=False)
+                if not ok:
+                    continue
+                entry["category"] = category
+                entry["text"] = text.strip()
+                entry["updated"] = int(_time.time())
+                save_memory_store(data)
+                status = "已更新记忆"
+            else:
+                terms = data.get("terms", [])
+                index = current["index"]
+                if index < 0 or index >= len(terms):
+                    continue
+                entry = terms[index]
+                ok, word = _tui_read_input(stdscr, "词语", str(entry.get("text", "")), secret=False)
+                if not ok or not word.strip():
+                    continue
+                ok, pinyin = _tui_read_input(stdscr, "拼音", str(entry.get("pinyin", "")), secret=False)
+                if not ok:
+                    continue
+                entry["text"] = word.strip()
+                entry["pinyin"] = _norm_pinyin(pinyin)
+                entry["source"] = "manual"
+                entry["updated"] = int(_time.time())
+                save_memory_store(data)
+                status = "已更新词条"
+            continue
+
+        if ch in ("d", "D"):
+            if current is None or current["kind"] == "auto":
+                _tui_message(stdscr, "不可删除", "自动画像不能单独删除；按 c 可清空自动学习数据。")
+                continue
+            if not _tui_confirm(stdscr, "按 y 确认删除选中条目，其它键取消"):
+                continue
+            data = load_memory_store()
+            if current["kind"] == "manual":
+                memories = data.get("memories", [])
+                index = current["index"]
+                if 0 <= index < len(memories):
+                    del memories[index]
+                    save_memory_store(data)
+                    status = "已删除记忆"
+                    sel_pos = min(sel_pos, max(0, len(selectable) - 2))
+            else:
+                terms = data.get("terms", [])
+                index = current["index"]
+                if 0 <= index < len(terms):
+                    del terms[index]
+                    save_memory_store(data)
+                    status = "已删除词条"
+                    sel_pos = min(sel_pos, max(0, len(selectable) - 2))
+            continue
+
+        if ch in ("c", "C"):
+            if not _tui_confirm(stdscr, "按 y 清空自动学习统计数据与学习词条（保留手动记忆/词条），其它键取消"):
+                continue
+            data = load_memory_store()
+            data["stats"] = {}
+            data["auto_memories"] = []
+            data["terms"] = [
+                term
+                for term in data.get("terms", [])
+                if isinstance(term, dict) and term.get("source") == "manual"
+            ]
+            save_memory_store(data)
+            status = "已清空自动学习数据（手动内容保留）"
+            sel_pos = 0
+            scroll = 0
+            continue
+
+
+def _tui_run(stdscr) -> str:
+    import curses
+
+    curses.curs_set(0)
+    stdscr.keypad(True)
+    state = tui_load_state()
+    selectable = [
+        i for i, item in enumerate(TUI_FIELDS) if "key" in item or "action" in item
+    ]
+    sel_pos = 0
+    scroll = 0
+    status = "就绪：↑↓ 选择，Enter 编辑/切换，s 保存并退出，q 放弃，t 测试连接"
+
+    while True:
+        try:
+            h, w = stdscr.getmaxyx()
+        except curses.error:
+            continue
+        stdscr.erase()
+        if h < 12 or w < 44:
+            try:
+                stdscr.addnstr(0, 0, "终端窗口太小，请放大后重试（至少 44x12）", max(1, w - 1))
+                stdscr.refresh()
+            except curses.error:
+                pass
+            try:
+                ch = stdscr.get_wch()
+            except curses.error:
+                continue
+            if ch in ("q", "Q"):
+                return "quit"
+            continue
+
+        header = [
+            "rime-aime 配置（AI 拼音）",
+            f"配置文件: {config_path()}",
+            "─" * max(1, w - 1),
+        ]
+        for row, line in enumerate(header):
+            try:
+                stdscr.addnstr(row, 0, line, w - 1, curses.A_BOLD if row == 0 else curses.A_NORMAL)
+            except curses.error:
+                pass
+
+        top = len(header)
+        footer_rows = 2
+        height = max(1, h - top - footer_rows)
+        selected_item = selectable[sel_pos]
+        if selected_item < scroll:
+            scroll = selected_item
+        elif selected_item >= scroll + height:
+            scroll = selected_item - height + 1
+        scroll = max(0, min(scroll, max(0, len(TUI_FIELDS) - height)))
+
+        for row_offset in range(height):
+            index = scroll + row_offset
+            if index >= len(TUI_FIELDS):
+                break
+            item = TUI_FIELDS[index]
+            y = top + row_offset
+            if "group" in item:
+                text = f"── {item['group']} ──"
+                attr = curses.A_BOLD
+            elif "action" in item:
+                prefix = "▶ " if index == selected_item else "  "
+                text = f"{prefix}{item['label']}"
+                attr = curses.A_REVERSE if index == selected_item else curses.A_NORMAL
+            else:
+                prefix = "▶ " if index == selected_item else "  "
+                text = f"{prefix}{item['label']}: {tui_display_value(state, item)}"
+                attr = curses.A_REVERSE if index == selected_item else curses.A_NORMAL
+            try:
+                stdscr.addnstr(y, 0, text, w - 1, attr)
+            except curses.error:
+                pass
+
+        help_line = "↑↓/jk 选择  Enter 编辑/切换  s 保存并退出  q 放弃  t 测试连接"
+        try:
+            stdscr.addnstr(h - 2, 0, help_line, w - 1, curses.A_DIM)
+            current = TUI_FIELDS[selected_item]
+            hint = current.get("help", "")
+            if current.get("action") == "test_api":
+                hint = current.get("help", "")
+            status_line = status if status else hint
+            stdscr.addnstr(h - 1, 0, status_line, w - 1)
+            stdscr.refresh()
+        except curses.error:
+            pass
+
+        try:
+            ch = stdscr.get_wch()
+        except curses.error:
+            continue
+
+        if ch in ("q", "Q"):
+            if state.get("_dirty") and not _tui_confirm(stdscr, "有未保存修改，按 y 放弃并退出，其它键返回"):
+                continue
+            return "cancelled"
+        if ch in ("s", "S"):
+            tui_save_state(state)
+            return "saved"
+        if ch in ("t", "T"):
+            tui_save_state(state)
+            _tui_progress(stdscr, "正在调用模型，请稍候...")
+            ok, output = perform_test(load_config(config_path()), "zhegewentixuyaozaitaoluyixia")
+            _tui_message(
+                stdscr,
+                "API 测试成功" if ok else "API 测试失败",
+                output,
+            )
+            status = "已保存并测试连接"
+            continue
+        if ch in (curses.KEY_UP, "k", "K"):
+            sel_pos = (sel_pos - 1) % len(selectable)
+            status = ""
+            continue
+        if ch in (curses.KEY_DOWN, "j", "J"):
+            sel_pos = (sel_pos + 1) % len(selectable)
+            status = ""
+            continue
+        if ch in (curses.KEY_PPAGE,):
+            sel_pos = max(0, sel_pos - max(1, height // 2))
+            status = ""
+            continue
+        if ch in (curses.KEY_NPAGE,):
+            sel_pos = min(len(selectable) - 1, sel_pos + max(1, height // 2))
+            status = ""
+            continue
+        if ch in ("\n", "\r", " ", curses.KEY_ENTER, curses.KEY_RIGHT):
+            item = TUI_FIELDS[selected_item]
+            if "action" in item:
+                action = item["action"]
+                if action == "memories":
+                    _tui_memory_screen(stdscr)
+                    status = "已返回设置"
+                elif action == "install_schema":
+                    try:
+                        messages = install_schema()
+                        _tui_message(stdscr, "安装/更新 rime-aime 配方", "\n".join(messages) + "\n\n完成后在鼠须管菜单点「重新部署」，并选择「AI 拼音」。")
+                        status = "已安装/更新 rime-aime 配方"
+                    except SystemExit as error:
+                        _tui_message(stdscr, "安装失败", str(error))
+                    except Exception as error:  # noqa: BLE001 - TUI reporting
+                        _tui_message(stdscr, "安装失败", str(error))
+                elif action == "test_api":
+                    tui_save_state(state)
+                    _tui_progress(stdscr, "正在调用模型，请稍候...")
+                    ok, output = perform_test(load_config(config_path()), "zhegewentixuyaozaitaoluyixia")
+                    _tui_message(stdscr, "API 测试成功" if ok else "API 测试失败", output)
+                    status = "已保存并测试连接"
+            else:
+                _tui_edit_item(stdscr, state, item)
+                status = ""
+            continue
+        if ch == "\x1b":
+            # Esc: quit with confirmation if dirty
+            if state.get("_dirty") and not _tui_confirm(stdscr, "有未保存修改，按 y 放弃并退出，其它键返回"):
+                continue
+            return "cancelled"
+
+
+def cmd_tui(args) -> int:
+    try:
+        import curses
+    except ImportError:
+        print("当前 Python 不支持 curses，无法启动 TUI", file=sys.stderr)
+        return 2
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print("tui 需要在交互式终端中运行", file=sys.stderr)
+        return 2
+    import locale
+
+    try:
+        locale.setlocale(locale.LC_ALL, "")
+    except locale.Error:
+        pass
+    try:
+        result = curses.wrapper(_tui_run)
+    except KeyboardInterrupt:
+        print("\n已取消")
+        return 130
+    if result == "saved":
+        print(f"已保存配置: {config_path()}")
+        print("插件会在下一次输入时自动加载新配置；如首次使用请确认方案已安装并重新部署鼠须管。")
+        return 0
+    print("未保存，已退出")
+    return 0
+
+
+def cmd_init(args) -> int:
+    updates = {}
+    if args.provider:
+        updates["enabled"] = True
+        updates["provider"] = args.provider
+        if not args.api_url:
+            updates["api_url"] = PROVIDER_DEFAULT_URL[args.provider]
+    if args.api_url:
+        updates["api_url"] = args.api_url
+    if args.model:
+        updates["model"] = args.model
+    if args.api_key:
+        updates["api_key"] = args.api_key
+    elif args.api_key_env:
+        updates["api_key"] = f"env:{args.api_key_env}"
+    elif args.api_key_file:
+        updates["api_key"] = ""
+        updates["api_key_file"] = args.api_key_file
+
+    path = config_path()
+    existing = load_config(path)
+    if not path.exists():
+        updates.setdefault("enabled", True)
+        updates.setdefault("provider", "openai")
+        updates.setdefault("api_url", PROVIDER_DEFAULT_URL["openai"])
+        updates.setdefault("debounce_ms", 250)
+        updates.setdefault("min_input_length", 2)
+        updates.setdefault("max_input_length", 120)
+        updates.setdefault("position", "first")
+        updates.setdefault("result_count", 1)
+        updates.setdefault("comment", "✨ AI")
+        updates.setdefault("timeout_ms", 15000)
+        updates.setdefault("max_tokens", 80)
+        updates.setdefault("temperature", 0.2)
+        updates.setdefault("context_chars", 24)
+        updates.setdefault("max_output_chars", 120)
+        updates.setdefault("debug", False)
+        updates.setdefault("auto_learn", True)
+    if "thinking" not in existing and "thinking" not in updates:
+        probe = {**existing, **{k: v for k, v in updates.items() if v is not None}}
+        if str(probe.get("provider", "openai")).strip().lower() == "openai":
+            probe_url = str(probe.get("api_url", "")).lower()
+            probe_model = str(probe.get("model", ""))
+            if "deepseek" in probe_url or probe_model.startswith("deepseek"):
+                updates["thinking"] = "disabled"
+    if "result_count" not in existing and "result_count" not in updates:
+        updates["result_count"] = 1
+    if "multi_min_input_length" not in existing and "multi_min_input_length" not in updates:
+        updates["multi_min_input_length"] = 12
+    if "auto_learn" not in existing and "auto_learn" not in updates:
+        updates["auto_learn"] = True
+    if "debounce_ms" not in existing and "debounce_ms" not in updates:
+        updates["debounce_ms"] = 250
+    upsert_config(path, updates)
+    merged = {**existing, **{k: v for k, v in updates.items() if v is not None}}
+    print(f"config written: {path} (mode 600)")
+
+    model = str(merged.get("model", "")).strip()
+    key = resolve_api_key(merged, user_dir())
+    if not model or not key:
+        print(
+            "warning: model or api key missing; run again with --model and "
+            "--api-key/--api-key-env/--api-key-file",
+            file=sys.stderr,
+        )
+
+    if not getattr(args, "no_schema", False):
+        for line in install_schema():
+            print(line)
+    for schema in args.schema:
+        print(enable_schema(schema))
+    print(
+        "next: redeploy Rime (Squirrel menu -> 重新部署), then pick "
+        "‘AI 拼音’ in the schema menu"
+    )
+    return 0
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog="rime-ai-config")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_init = sub.add_parser("init", help="create or update ai_candidate.yaml")
+    p_init.add_argument("--provider", choices=["openai", "anthropic"])
+    p_init.add_argument("--api-url")
+    p_init.add_argument("--api-key")
+    p_init.add_argument("--api-key-env", metavar="VAR")
+    p_init.add_argument("--api-key-file", metavar="FILE")
+    p_init.add_argument("--model")
+    p_init.add_argument(
+        "--schema",
+        action="append",
+        default=[],
+        help="also patch this existing schema (legacy; not needed for rime_aime)",
+    )
+    p_init.add_argument(
+        "--no-schema",
+        action="store_true",
+        help="only write ai_candidate.yaml; do not install the rime-aime recipe files",
+    )
+    p_init.set_defaults(func=cmd_init)
+
+    p_install = sub.add_parser(
+        "install-schema",
+        help="install the rime-aime schema/dictionary into the Rime user dir",
+    )
+    p_install.set_defaults(
+        func=lambda a: _run_install_schema()
+    )
+
+    p_enable = sub.add_parser("enable-schema", help="add translator to schema patch")
+    p_enable.add_argument("schemas", nargs="*")
+    p_enable.set_defaults(
+        func=lambda a: _run_schemas(a.schemas, enable_schema)
+    )
+
+    p_disable = sub.add_parser("disable-schema", help="remove translator from schema patch")
+    p_disable.add_argument("schemas", nargs="*")
+    p_disable.set_defaults(
+        func=lambda a: _run_schemas(a.schemas, disable_schema)
+    )
+
+    p_tui = sub.add_parser("tui", help="interactive TUI settings editor")
+    p_tui.set_defaults(func=cmd_tui)
+
+    p_show = sub.add_parser("show", help="show config with api key redacted")
+    p_show.set_defaults(func=lambda a: _show())
+
+    p_test = sub.add_parser("test", help="call the configured API directly")
+    p_test.add_argument("pinyin", nargs="?", default="zhegewentixuyaozaitaoluyixia")
+    p_test.set_defaults(func=cmd_test)
+
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+def _run_install_schema() -> int:
+    for line in install_schema():
+        print(line)
+    print("redeploy Rime to apply")
+    return 0
+
+
+def _run_schemas(schemas, fn) -> int:
+    targets = schemas or default_schemas()
+    for schema in targets:
+        print(fn(schema))
+    print("redeploy Rime to apply")
+    return 0
+
+
+def _show() -> int:
+    schema_file = user_dir() / f"{SCHEMA_ID}.schema.yaml"
+    default_custom = user_dir() / "default.custom.yaml"
+    listed = default_custom.exists() and SCHEMA_ID in default_custom.read_text(
+        encoding="utf-8", errors="replace"
+    )
+    print(f"user dir: {user_dir()}")
+    print(f"config:   {config_path()} ({'exists' if config_path().exists() else 'missing'})")
+    print(f"schema:   current={current_schema() or '(unknown)'}; {SCHEMA_ID}: "
+          f"{'installed' if schema_file.exists() else 'missing'}, "
+          f"{'listed' if listed else 'not listed'} in default.custom.yaml")
+    print("--- ai_candidate.yaml ---")
+    print(redacted_config())
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

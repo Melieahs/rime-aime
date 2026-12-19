@@ -1,0 +1,11 @@
+[recipe]
+id = "all"
+name = "完整安装、更新"
+
+[install]
+source = [
+  "rime_aime.schema.yaml",
+  "rime_aime.dict.yaml",
+  "default.yaml",
+  "squirrel.yaml",
+]
