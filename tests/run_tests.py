@@ -62,6 +62,14 @@ def write_config(user_dir: Path, server: MockLLMServer, **overrides) -> None:
         "comment": "✨ AI",
         "debug": True,
     }
+    for key in (
+        "auto_learn",
+        "ai_profile",
+        "ai_profile_min_commits",
+        "ai_profile_interval_minutes",
+    ):
+        if key in overrides:
+            values[key] = overrides[key]
     if overrides.get("thinking") is not None:
         values["thinking"] = overrides["thinking"]
     if overrides.get("reasoning_effort"):
@@ -119,6 +127,8 @@ def run_harness(user_dir: Path, **env_overrides) -> tuple[dict, str, float]:
             "AIC_WAIT_MS": str(env_overrides.get("wait_ms", 4000)),
             "AIC_PAUSE_MS": str(env_overrides.get("pause_ms", 0)),
             "AIC_EXTRA_KEYS": env_overrides.get("extra_keys", ""),
+            "AIC_COMMIT_KEYS": env_overrides.get("commit_keys", ""),
+            "AIC_COMMIT_WAIT_MS": str(env_overrides.get("commit_wait_ms", 0)),
         }
     )
     started = time.time()
@@ -442,6 +452,9 @@ def test_memory_prompt_python():
                     "auto_memories": [
                         {"category": "标点习惯", "text": "句末通常不加标点"}
                     ],
+                    "ai_memories": [
+                        {"category": "表达口吻", "text": "表达简洁直接，常用“说实话”作转折"}
+                    ],
                     "stats": {"commits": 10},
                 },
                 ensure_ascii=False,
@@ -453,16 +466,74 @@ def test_memory_prompt_python():
         prompt = mod.memory_prompt_for_request("wozaikanzhetian")
         assert "遮天" in prompt and "zhetian" in prompt, prompt
         assert "反代" not in prompt, prompt
-        assert "说实话" in prompt and "句末通常不加标点" in prompt, prompt
+        assert "说实话" in prompt and "只读参考" in prompt, prompt
+        assert "句末通常不加标点" not in prompt, prompt
         unrelated = mod.memory_prompt_for_request("suibianxie")
-        assert "优先词库" not in unrelated and "句末通常不加标点" in unrelated, unrelated
-        print("  ok (python prompt injection)")
+        assert "优先词库" not in unrelated and "说实话" in unrelated, unrelated
+        assert "句末通常不加标点" not in unrelated, unrelated
+        print("  ok (python prompt injection, AI profile priority)")
     finally:
         if old_env is None:
             os.environ.pop("RIME_USER_DIR", None)
         else:
             os.environ["RIME_USER_DIR"] = old_env
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_ai_profile_reflection_integration():
+    with MockLLMServer() as server:
+        reflection = json.dumps(
+            {
+                "memories": [
+                    {"category": "表达口吻", "text": "表达简洁直接"},
+                    {"category": "常用词", "text": "经常讨论性能优化"},
+                ]
+            },
+            ensure_ascii=False,
+        )
+        server.state.reply = reflection
+        tmp = Path(tempfile.mkdtemp(prefix="aic-reflect-"))
+        try:
+            write_config(
+                tmp,
+                server,
+                auto_learn=True,
+                ai_profile=True,
+                ai_profile_min_commits=1,
+                ai_profile_interval_minutes=0,
+            )
+            run_harness(
+                tmp,
+                keys="zhegewenti",
+                wait_ms=2500,
+                commit_keys="{space}",
+                commit_wait_ms=2500,
+            )
+            deadline = time.time() + 5
+            data = None
+            while time.time() < deadline:
+                try:
+                    data = json.loads((tmp / "ai_memory.json").read_text("utf-8"))
+                except Exception:
+                    data = None
+                if data and data.get("ai_memories"):
+                    break
+                time.sleep(0.1)
+            assert data and data.get("ai_memories"), (
+                f"ai_memories not written\nrequests={len(server.state.requests)}\n"
+                f"log={log_text(tmp)}"
+            )
+            texts = [m.get("text", "") for m in data["ai_memories"]]
+            assert "表达简洁直接" in texts, texts
+            reflect_reqs = [
+                r for r in server.state.requests
+                if "当前 AI 画像" in r["raw"] or "当前 AI 画像" in json.dumps(r["body"], ensure_ascii=False)
+            ]
+            assert reflect_reqs, f"no reflection request logged: {len(server.state.requests)}"
+            assert data.get("profile_meta", {}).get("reflections", 0) >= 1, data
+            print(f"  ok ({len(data['ai_memories'])} ai memories, {len(server.state.requests)} requests)")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 def test_tui_edits_result_count_and_position():
@@ -578,6 +649,7 @@ TESTS = [
     ("multiple: near-duplicate lines collapse (punctuation/space)", test_multi_candidate_dedup_and_punctuation),
     ("learning: commits produce terms/auto-memories and prompt injection", test_learning_memory_unit),
     ("learning: python prompt injection matches plugin", test_memory_prompt_python),
+    ("learning: AI profile reflection runs on commit and updates ai_memories", test_ai_profile_reflection_integration),
     ("tui: edit result_count and position, then save", test_tui_edits_result_count_and_position),
     ("min length override: below threshold is ignored", test_short_input_not_sent),
 ]

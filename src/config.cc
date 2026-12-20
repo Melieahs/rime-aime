@@ -282,6 +282,15 @@ AiConfig LoadConfigFromUserDir(const std::string& user_dir) {
   if (file.GetBool("auto_learn", &bool_value)) {
     cfg.auto_learn = bool_value;
   }
+  if (file.GetBool("ai_profile", &bool_value)) {
+    cfg.ai_profile = bool_value;
+  }
+  if (file.GetInt("ai_profile_min_commits", &int_value)) {
+    cfg.ai_profile_min_commits = Clamp(int_value, 1, 500);
+  }
+  if (file.GetInt("ai_profile_interval_minutes", &int_value)) {
+    cfg.ai_profile_interval_minutes = Clamp(int_value, 0, 1440);
+  }
 
   cfg.error.clear();
   return cfg;

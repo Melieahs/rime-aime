@@ -50,6 +50,11 @@ struct AiConfig {
 
   // Learn local preferences/terms from committed text (ai_memory.json).
   bool auto_learn = true;
+  // Periodically let the model organize recent typing samples into a concise
+  // profile (ai_memories in ai_memory.json).
+  bool ai_profile = true;
+  int ai_profile_min_commits = 20;
+  int ai_profile_interval_minutes = 30;
 
   // Human-readable reason when the configuration could not be used.
   std::string error;

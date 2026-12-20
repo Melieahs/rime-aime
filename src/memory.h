@@ -20,6 +20,28 @@ void MemoryRecordCommit(const std::string& user_dir,
 std::string MemoryPromptForRequest(const std::string& user_dir,
                                    const std::string& input);
 
+// AI-organized user profile reflection.
+struct AiReflectionJob {
+  bool needed = false;
+  std::string system_prompt;
+  std::string user_prompt;
+};
+
+// Checks whether enough new commits accumulated and the cooldown elapsed. If
+// so, reserves the attempt in ai_memory.json and fills the prompts for the
+// reflection model call.
+AiReflectionJob PrepareAiReflection(const std::string& user_dir,
+                                    int min_commits,
+                                    int interval_seconds,
+                                    int max_samples);
+
+// Parses the reflection model output (strict JSON: {"memories":[{category,
+// text}]}) and replaces ai_memories in ai_memory.json. Returns false and fills
+// `error` when the output is not valid, leaving the existing profile intact.
+bool ApplyAiReflection(const std::string& user_dir,
+                       const std::string& model_output,
+                       std::string* error);
+
 }  // namespace aic
 
 #endif  // RIME_AI_CANDIDATE_MEMORY_H_

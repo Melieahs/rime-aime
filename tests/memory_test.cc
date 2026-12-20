@@ -70,6 +70,62 @@ int main(int argc, char** argv) {
                  p2.c_str());
     return 1;
   }
+  // --- AI reflection: threshold, cooldown, JSON parsing/filtering ---
+  auto job = aic::PrepareAiReflection(dir, 20, 0, 40);
+  if (job.needed) {
+    std::fprintf(stderr, "reflection should wait for min_commits\n");
+    return 1;
+  }
+  job = aic::PrepareAiReflection(dir, 5, 0, 40);
+  if (!job.needed || job.user_prompt.find("最近上屏记录") == std::string::npos ||
+      job.user_prompt.find("遮天") == std::string::npos ||
+      job.system_prompt.find("memories") == std::string::npos) {
+    std::fprintf(stderr, "reflection job missing evidence/prompt\n");
+    return 1;
+  }
+  // New commit soon after reservation must respect the cooldown interval.
+  aic::MemoryRecordCommit(dir, "ceshi", "测试");
+  job = aic::PrepareAiReflection(dir, 1, 3600, 40);
+  if (job.needed) {
+    std::fprintf(stderr, "reflection cooldown not respected\n");
+    return 1;
+  }
+
+  std::string err;
+  if (aic::ApplyAiReflection(dir, "not json at all", &err)) {
+    std::fprintf(stderr, "invalid reflection output accepted\n");
+    return 1;
+  }
+  const std::string reflection =
+      "```json\n"
+      "{\"memories\":["
+      "{\"category\":\"表达口吻\",\"text\":\"表达简洁直接，常用“说实话”作转折\"},"
+      "{\"category\":\"未知类别\",\"text\":\"应被丢弃\"},"
+      "{\"category\":\"标点习惯\",\"text\":\"句末通常不加标点\"},"
+      "{\"category\":\"标点习惯\",\"text\":\"句末通常不加标点\"},"
+      "{\"category\":\"常用词\",\"text\":\"经常提到《遮天》\"}]}\n"
+      "```";
+  if (!aic::ApplyAiReflection(dir, reflection, &err)) {
+    std::fprintf(stderr, "valid reflection rejected: %s\n", err.c_str());
+    return 1;
+  }
+  const std::string p3 = aic::MemoryPromptForRequest(dir, "suibianxie");
+  if (p3.find("表达简洁直接") == std::string::npos ||
+      p3.find("经常提到《遮天》") == std::string::npos) {
+    std::fprintf(stderr, "ai_memories not injected:\n%s\n", p3.c_str());
+    return 1;
+  }
+  if (p3.find("未知类别") != std::string::npos) {
+    std::fprintf(stderr, "invalid category not filtered:\n%s\n", p3.c_str());
+    return 1;
+  }
+  // AI profile replaces the local auto profile in the prompt.
+  if (p3.find("自动画像") != std::string::npos ||
+      p3.find("根据已上屏") != std::string::npos) {
+    std::fprintf(stderr, "auto_memories should yield to ai_memories:\n%s\n",
+                 p3.c_str());
+    return 1;
+  }
   std::printf("memory_test OK\n");
   return 0;
 }

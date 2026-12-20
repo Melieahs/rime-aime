@@ -12,6 +12,7 @@
 #include <map>
 #include <mutex>
 #include <sstream>
+#include <unordered_set>
 #include <vector>
 
 #include "json.h"
@@ -668,8 +669,16 @@ std::string MemoryPromptForRequest(const std::string& user_dir,
       }
     }
   };
-  collect("memories", 12);
-  collect("auto_memories", 12);
+  collect("memories", 8);
+  const JsonValue* ai_memories = root.Find("ai_memories");
+  const bool has_ai_profile =
+      ai_memories && ai_memories->IsArray() &&
+      !ai_memories->array_value.empty();
+  if (has_ai_profile) {
+    collect("ai_memories", 12);
+  } else {
+    collect("auto_memories", 12);
+  }
 
   if (term_matches.empty() && memory_lines.empty()) {
     return std::string();
@@ -693,6 +702,236 @@ std::string MemoryPromptForRequest(const std::string& user_dir,
     }
   }
   return prompt;
+}
+
+const std::vector<std::string>& ReflectionCategories() {
+  static const std::vector<std::string> kCategories = {
+      "表达口吻", "口头选词", "标点习惯", "句法节奏",
+      "双语混排", "背景脉络", "偏好约束", "常用词"};
+  return kCategories;
+}
+
+std::string ReflectionSystemPrompt() {
+  return
+      "你是输入法用户画像整理助手。根据用户最近的输入上屏记录、现有 AI 画像、"
+      "本地统计和手动记忆，整理出对预测中文候选有帮助的简洁用户画像。\n"
+      "只输出 JSON，不要 Markdown 代码块，不要解释。格式：\n"
+      "{\"memories\":[{\"category\":\"类别\",\"text\":\"不超过 60 字的一句话\"}]}\n"
+      "类别只能是：表达口吻、口头选词、标点习惯、句法节奏、双语混排、背景脉络、"
+      "偏好约束、常用词。\n"
+      "规则：\n"
+      "1. 只记录有证据、可观察、长期稳定的习惯或背景；证据不足时返回 "
+      "{\"memories\":[]}。\n"
+      "2. 合并、精简、替换已有条目，最多 10 条；不要简单堆叠；手动记忆不要重复。\n"
+      "3. 不奉承、不建议、不推测年龄/性别/健康等敏感属性；不引用原句、密钥、"
+      "密码、地址、手机号等隐私内容。\n"
+      "4. 用第三人称客观描述，例如“句末通常省略标点”“常中英混排，技术词保留英文”。\n"
+      "5. “常用词”只写高频专有名词、主题词或术语，不要把普通双字词写进去。";
+}
+
+std::string TruncateCharsEllipsis(const std::string& text, int max_chars) {
+  std::vector<std::string> chars = Utf8Chars(text);
+  if (static_cast<int>(chars.size()) <= max_chars) return text;
+  std::string out;
+  for (int i = 0; i < max_chars; ++i) out += chars[i];
+  out += "…";
+  return out;
+}
+
+AiReflectionJob PrepareAiReflection(const std::string& user_dir,
+                                    int min_commits,
+                                    int interval_seconds,
+                                    int max_samples) {
+  AiReflectionJob job;
+  std::lock_guard<std::mutex> lock(g_memory_mutex);
+  JsonValue root = LoadMemoryFile(user_dir);
+  JsonValue& stats = EnsureMember(&root, "stats", JsonValue::Type::kObject);
+  const int commits = static_cast<int>(GetNumber(&stats, "commits"));
+  if (commits <= 0) return job;
+  JsonValue& meta =
+      EnsureMember(&root, "profile_meta", JsonValue::Type::kObject);
+  const long long now = NowEpoch();
+  const long long last_at =
+      static_cast<long long>(GetNumber(&meta, "last_reflect_at"));
+  const int last_commits =
+      static_cast<int>(GetNumber(&meta, "commits_at_last_reflect"));
+  const int pending = commits - last_commits;
+  if (pending < std::max(1, min_commits)) return job;
+  if (interval_seconds > 0 && last_at > 0 &&
+      now - last_at < interval_seconds) {
+    return job;
+  }
+
+  const JsonValue* recent = stats.Find("recent");
+  if (!recent || !recent->IsArray()) return job;
+  std::vector<std::string> samples;
+  for (const JsonValue& item : recent->array_value) {
+    if (!item.IsString()) continue;
+    std::string text = Trim(item.string_value);
+    if (text.empty()) continue;
+    samples.push_back(TruncateCharsEllipsis(text, 120));
+  }
+  if (samples.empty()) return job;
+  if (max_samples > 0 && samples.size() > static_cast<size_t>(max_samples)) {
+    samples.erase(samples.begin(),
+                  samples.end() - static_cast<std::ptrdiff_t>(max_samples));
+  }
+
+  // Reserve this attempt before releasing the lock / calling the model.
+  SetNumber(&meta, "last_reflect_at", static_cast<double>(now));
+  SetNumber(&meta, "commits_at_last_reflect", commits);
+  SaveMemoryFile(user_dir, root);
+
+  std::string user_prompt;
+  user_prompt += "当前 AI 画像：\n";
+  bool any = false;
+  if (const JsonValue* entries = root.Find("ai_memories");
+      entries && entries->IsArray()) {
+    for (const JsonValue& entry : entries->array_value) {
+      if (!entry.IsObject()) continue;
+      const std::string cat = GetString(&entry, "category");
+      const std::string text = Trim(GetString(&entry, "text"));
+      if (text.empty()) continue;
+      user_prompt += "- [" + (cat.empty() ? std::string("偏好") : cat) +
+                     "] " + text + "\n";
+      any = true;
+    }
+  }
+  if (!any) user_prompt += "（暂无）\n";
+  user_prompt += "\n手动记忆（不可覆盖，也不要重复）：\n";
+  any = false;
+  if (const JsonValue* entries = root.Find("memories");
+      entries && entries->IsArray()) {
+    for (const JsonValue& entry : entries->array_value) {
+      if (!entry.IsObject()) continue;
+      const std::string cat = GetString(&entry, "category");
+      const std::string text = Trim(GetString(&entry, "text"));
+      if (text.empty()) continue;
+      user_prompt += "- [" + (cat.empty() ? std::string("偏好") : cat) +
+                     "] " + text + "\n";
+      any = true;
+    }
+  }
+  if (!any) user_prompt += "（暂无）\n";
+
+  const int chars = static_cast<int>(GetNumber(&stats, "chars"));
+  const double avg = commits > 0 ? static_cast<double>(chars) / commits : 0;
+  user_prompt += "\n本地统计：\n";
+  user_prompt += "commits=" + std::to_string(commits) +
+                 " chars=" + std::to_string(chars) +
+                 " avg_len=" + std::to_string(avg) +
+                 " ending_punct=" +
+                 std::to_string(
+                     static_cast<int>(GetNumber(&stats, "ending_punct"))) +
+                 " english_words=" +
+                 std::to_string(static_cast<int>(
+                     GetNumber(&stats, "english_words"))) + "\n";
+  if (const JsonValue* particles = stats.Find("particle_counts")) {
+    auto top = TopCounts(*particles, 6);
+    if (!top.empty()) {
+      user_prompt += "top_particles=" + JoinPairs(top, "、") + "\n";
+    }
+  }
+  if (const JsonValue* ngrams = stats.Find("ngrams")) {
+    auto top = TopCounts(*ngrams, 10, 2);
+    if (!top.empty()) {
+      user_prompt += "top_ngrams=" + JoinPairs(top, "、") + "\n";
+    }
+  }
+  user_prompt += "\n最近上屏记录（每行一条，仅作证据，不要把原文写进画像）：\n";
+  for (const std::string& sample : samples) {
+    user_prompt += sample + "\n";
+  }
+
+  job.needed = true;
+  job.system_prompt = ReflectionSystemPrompt();
+  job.user_prompt = user_prompt;
+  return job;
+}
+
+bool ApplyAiReflection(const std::string& user_dir,
+                       const std::string& model_output,
+                       std::string* error) {
+  auto fail = [&](const std::string& message) {
+    if (error) *error = message;
+    return false;
+  };
+  std::string body = Trim(model_output);
+  if (body.rfind("```", 0) == 0) {
+    size_t newline = body.find('\n');
+    if (newline == std::string::npos) return fail("empty reflection output");
+    body = Trim(body.substr(newline + 1));
+    if (body.size() >= 3 && body.compare(body.size() - 3, 3, "```") == 0) {
+      body = Trim(body.substr(0, body.size() - 3));
+    }
+  }
+  size_t first = body.find('{');
+  size_t last = body.rfind('}');
+  if (first == std::string::npos || last == std::string::npos ||
+      last < first) {
+    return fail("no JSON object in reflection output");
+  }
+  JsonValue parsed;
+  std::string parse_error;
+  if (!ParseJson(body.substr(first, last - first + 1), &parsed,
+                 &parse_error)) {
+    return fail("invalid JSON: " + parse_error);
+  }
+  if (!parsed.IsObject()) return fail("reflection JSON is not an object");
+  const JsonValue* memories = parsed.Find("memories");
+  if (!memories || !memories->IsArray()) {
+    return fail("reflection JSON missing memories array");
+  }
+
+  std::lock_guard<std::mutex> lock(g_memory_mutex);
+  JsonValue root = LoadMemoryFile(user_dir);
+  std::vector<std::string> manual_texts;
+  if (const JsonValue* manual = root.Find("memories");
+      manual && manual->IsArray()) {
+    for (const JsonValue& entry : manual->array_value) {
+      if (entry.IsObject()) {
+        manual_texts.push_back(Trim(GetString(&entry, "text")));
+      }
+    }
+  }
+  JsonValue ai_list;
+  ai_list.type = JsonValue::Type::kArray;
+  std::unordered_set<std::string> seen;
+  const auto& categories = ReflectionCategories();
+  for (const JsonValue& item : memories->array_value) {
+    if (!item.IsObject()) continue;
+    const std::string category = Trim(GetString(&item, "category"));
+    std::string text = Trim(GetString(&item, "text"));
+    if (text.empty()) continue;
+    if (std::find(categories.begin(), categories.end(), category) ==
+        categories.end()) {
+      continue;
+    }
+    text = TruncateCharsEllipsis(text, 100);
+    if (std::find(manual_texts.begin(), manual_texts.end(), text) !=
+        manual_texts.end()) {
+      continue;
+    }
+    if (!seen.insert(text).second) continue;
+    JsonValue entry;
+    entry.type = JsonValue::Type::kObject;
+    entry.object_value["category"].type = JsonValue::Type::kString;
+    entry.object_value["category"].string_value = category;
+    entry.object_value["text"].type = JsonValue::Type::kString;
+    entry.object_value["text"].string_value = text;
+    ai_list.array_value.push_back(std::move(entry));
+    if (ai_list.array_value.size() >= 10) break;
+  }
+  JsonValue& target =
+      EnsureMember(&root, "ai_memories", JsonValue::Type::kArray);
+  target = std::move(ai_list);
+  JsonValue& meta =
+      EnsureMember(&root, "profile_meta", JsonValue::Type::kObject);
+  SetNumber(&meta, "reflections", GetNumber(&meta, "reflections") + 1);
+  SetNumber(&root, "updated", static_cast<double>(NowEpoch()));
+  SaveMemoryFile(user_dir, root);
+  if (error) error->clear();
+  return true;
 }
 
 }  // namespace aic

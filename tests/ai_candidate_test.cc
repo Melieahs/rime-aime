@@ -171,6 +171,19 @@ int main() {
   }
   PrintContext(rime, session, "final");
 
+  // Optional commit step (e.g. "{space}") to exercise OnCommit/learning.
+  const char* commit_keys = std::getenv("AIC_COMMIT_KEYS");
+  if (commit_keys && *commit_keys) {
+    rime->simulate_key_sequence(session, commit_keys);
+    long wait_commit_ms = 0;
+    if (const char* env = std::getenv("AIC_COMMIT_WAIT_MS")) {
+      wait_commit_ms = std::atol(env);
+    }
+    if (wait_commit_ms > 0) {
+      Pump(std::chrono::milliseconds(wait_commit_ms));
+    }
+  }
+
   rime->destroy_session(session);
   rime->finalize();
   return 0;

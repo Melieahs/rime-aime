@@ -817,6 +817,127 @@ ModelResult CallModel(const AiConfig& cfg,
   return result;
 }
 
+std::string BuildReflectionBody(const AiConfig& cfg,
+                                const std::string& system_prompt,
+                                const std::string& user_prompt,
+                                int max_tokens) {
+  std::string body;
+  if (cfg.IsAnthropic()) {
+    body = "{\"model\":\"" + JsonEscape(cfg.model) + "\",\"max_tokens\":" +
+           std::to_string(max_tokens);
+    if (cfg.temperature >= 0) {
+      body += ",\"temperature\":" + std::to_string(cfg.temperature);
+    }
+    body += ",\"system\":\"" + JsonEscape(system_prompt) +
+            "\",\"messages\":[{\"role\":\"user\",\"content\":\"" +
+            JsonEscape(user_prompt) + "\"}]}";
+    return body;
+  }
+  const std::string thinking = EffectiveThinking(cfg);
+  const std::string model = EffectiveModel(cfg, thinking);
+  body = "{\"model\":\"" + JsonEscape(model) +
+         "\",\"stream\":false,\"max_tokens\":" +
+         std::to_string(max_tokens);
+  if (thinking == "disabled" || thinking == "enabled") {
+    body += ",\"thinking\":{\"type\":\"" + thinking + "\"}";
+    if (thinking == "enabled" && !cfg.reasoning_effort.empty()) {
+      body += ",\"reasoning_effort\":\"" + JsonEscape(cfg.reasoning_effort) +
+              "\"";
+    }
+  }
+  if (cfg.temperature >= 0) {
+    body += ",\"temperature\":" + std::to_string(cfg.temperature);
+  }
+  body += ",\"messages\":[{\"role\":\"system\",\"content\":\"" +
+          JsonEscape(system_prompt) +
+          "\"},{\"role\":\"user\",\"content\":\"" +
+          JsonEscape(user_prompt) + "\"}]}";
+  return body;
+}
+
+ModelResult CallReflectionModel(const AiConfig& cfg,
+                                const std::string& system_prompt,
+                                const std::string& user_prompt) {
+  ModelResult result;
+  std::vector<std::string> headers;
+  headers.push_back("Content-Type: application/json");
+  if (cfg.IsAnthropic()) {
+    headers.push_back("x-api-key: " + cfg.api_key);
+    headers.push_back("anthropic-version: 2023-06-01");
+  } else {
+    headers.push_back("Authorization: Bearer " + cfg.api_key);
+  }
+  const int max_tokens = std::max(cfg.max_tokens, 768);
+  const std::string body =
+      BuildReflectionBody(cfg, system_prompt, user_prompt, max_tokens);
+  std::atomic<bool> cancel{false};
+  HttpResponse response =
+      HttpPostJson(cfg.api_url, headers, body, cfg.timeout_ms,
+                   cfg.connect_timeout_ms, &cancel);
+  if (!response.ok) {
+    result.error = response.error.empty() ? "request failed" : response.error;
+    if (!response.body.empty()) {
+      result.error += " | " + Snippet(response.body, 200);
+    }
+    return result;
+  }
+  JsonValue root;
+  std::string parse_error;
+  if (!ParseJson(response.body, &root, &parse_error)) {
+    result.error = "invalid JSON response: " + parse_error;
+    return result;
+  }
+  result.text = cfg.IsAnthropic() ? ExtractAnthropicText(root)
+                                  : ExtractOpenAiText(root);
+  if (result.text.empty()) {
+    result.error = "no text in reflection response";
+    return result;
+  }
+  result.ok = true;
+  return result;
+}
+
+std::atomic<bool> g_ai_profile_busy{false};
+
+void StartAiProfileReflection(const std::string& user_dir,
+                              const AiConfig& cfg) {
+  if (!cfg.ai_profile) {
+    return;
+  }
+  bool expected = false;
+  if (!g_ai_profile_busy.compare_exchange_strong(expected, true)) {
+    return;
+  }
+  AiReflectionJob job = PrepareAiReflection(
+      user_dir, cfg.ai_profile_min_commits,
+      cfg.ai_profile_interval_minutes * 60, 40);
+  if (!job.needed) {
+    g_ai_profile_busy.store(false);
+    return;
+  }
+  try {
+    std::thread([user_dir, cfg, job]() {
+      FileLogger logger(user_dir, cfg.debug);
+      logger.Debug("AI profile reflection start");
+      ModelResult result =
+          CallReflectionModel(cfg, job.system_prompt, job.user_prompt);
+      if (!result.ok) {
+        logger.Error("AI profile reflection failed: " + result.error);
+      } else {
+        std::string error;
+        if (ApplyAiReflection(user_dir, result.text, &error)) {
+          logger.Debug("AI profile reflection updated");
+        } else {
+          logger.Error("AI profile reflection invalid: " + error);
+        }
+      }
+      g_ai_profile_busy.store(false);
+    }).detach();
+  } catch (...) {
+    g_ai_profile_busy.store(false);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Per-translator session: debounce, worker thread, cache, UI refresh
 // ---------------------------------------------------------------------------
@@ -1218,15 +1339,16 @@ void Session::OnCommit(rime::Context* ctx) {
     return;
   }
   std::string input;
-  bool auto_learn = false;
+  AiConfig snapshot;
   {
     std::lock_guard<std::mutex> lock(mu_);
     input = last_query_input_;
     last_query_input_.clear();
-    auto_learn = cfg_.auto_learn;
+    snapshot = cfg_;
   }
-  if (auto_learn) {
+  if (snapshot.auto_learn) {
     MemoryRecordCommit(user_dir_, input, text);
+    StartAiProfileReflection(user_dir_, snapshot);
   }
 }
 

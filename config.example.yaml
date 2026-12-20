@@ -57,3 +57,9 @@ debug: false
 # 自动学习：从已上屏文本统计常用词、标点/口吻/中英混排习惯，写入 ~/Library/Rime/ai_memory.json
 # 并在后续请求中注入提示词；可在 rime-ai-config tui ->「词库与记忆」中管理或关闭
 auto_learn: true
+
+# AI 归纳用户画像：累计到一定新上屏次数且超过最短间隔后，后台调用模型把近期上屏、
+# 本地统计、已有画像与手动记忆整理为简洁的 ai_memories（最多 10 条），后续优先注入
+ai_profile: true
+ai_profile_min_commits: 20
+ai_profile_interval_minutes: 30
