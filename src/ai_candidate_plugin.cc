@@ -211,6 +211,13 @@ class FileLogger {
     if (std::strcmp(level, "DEBUG") == 0 && !debug_) {
       return;
     }
+    // Keep the log bounded: rotate once when it grows past 2 MB.
+    struct stat st;
+    if (stat(path_.c_str(), &st) == 0 && st.st_size > 2 * 1024 * 1024) {
+      const std::string rotated = path_ + ".1";
+      std::remove(rotated.c_str());
+      std::rename(path_.c_str(), rotated.c_str());
+    }
     std::ofstream out(path_, std::ios::app);
     if (!out) {
       return;

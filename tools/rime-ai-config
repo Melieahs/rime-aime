@@ -9,6 +9,7 @@ Usage:
   rime-ai-config disable-schema [SCHEMA ...]
   rime-ai-config show
   rime-ai-config test [PINYIN]
+  rime-ai-config reload          redeploy Rime via Squirrel --reload
 
 The Rime user directory defaults to ~/Library/Rime and can be overridden with
 RIME_USER_DIR.
@@ -21,6 +22,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import urllib.error
 import urllib.request
@@ -885,6 +887,11 @@ TUI_FIELDS = [
         "label": "测试 API 连接（保存后调用一次）",
         "help": "使用当前配置请求一句示例拼音并显示返回或错误",
     },
+    {
+        "action": "reload_rime",
+        "label": "重新部署鼠须管 Rime（应用方案/词典/配置）",
+        "help": "调用 Squirrel --reload 重新部署，不重启输入法进程",
+    },
 ]
 
 
@@ -1318,9 +1325,20 @@ def _tui_memory_screen(stdscr) -> None:
 
         stats = data.get("stats", {}) if isinstance(data.get("stats"), dict) else {}
         commits = stats.get("commits", 0) if isinstance(stats, dict) else 0
+        meta = data.get("profile_meta", {}) if isinstance(data.get("profile_meta"), dict) else {}
+        reflections = int(meta.get("reflections", 0) or 0)
+        at_last = int(meta.get("commits_at_last_reflect", 0) or 0)
+        cfg = load_config(config_path())
+        min_commits = int(cfg.get("ai_profile_min_commits", 20) or 20)
+        pending = max(0, int(commits) - at_last)
+        if _tui_bool(cfg.get("ai_profile", True), True):
+            remain = max(0, min_commits - pending)
+            reflect_text = f"AI 画像: 已整理 {reflections} 次，下次还差 {remain} 条上屏"
+        else:
+            reflect_text = "AI 画像: 已关闭（使用本地统计画像）"
         header = [
             "词库与记忆（本地保存）",
-            f"文件: {memory_path()}   已学习上屏样本: {commits}",
+            f"文件: {memory_path()}   已学习上屏样本: {commits}   {reflect_text}",
             "─" * max(1, w - 1),
         ]
         for row_index, line in enumerate(header):
@@ -1688,12 +1706,22 @@ def _tui_run(stdscr) -> str:
                 elif action == "install_schema":
                     try:
                         messages = install_schema()
-                        _tui_message(stdscr, "安装/更新 rime-aime 配方", "\n".join(messages) + "\n\n完成后在鼠须管菜单点「重新部署」，并选择「AI 拼音」。")
-                        status = "已安装/更新 rime-aime 配方"
+                        ok, detail = reload_rime()
+                        suffix = detail if ok else f"请手动在鼠须管菜单点「重新部署」：{detail}"
+                        _tui_message(
+                            stdscr,
+                            "安装/更新 rime-aime 配方",
+                            "\n".join(messages) + "\n\n" + suffix + "\n然后选择「AI 拼音」。",
+                        )
+                        status = "已安装/更新 rime-aime 配方" + ("并重新部署" if ok else "")
                     except SystemExit as error:
                         _tui_message(stdscr, "安装失败", str(error))
                     except Exception as error:  # noqa: BLE001 - TUI reporting
                         _tui_message(stdscr, "安装失败", str(error))
+                elif action == "reload_rime":
+                    ok, detail = reload_rime()
+                    _tui_message(stdscr, "重新部署鼠须管" if ok else "重新部署失败", detail)
+                    status = detail
                 elif action == "test_api":
                     tui_save_state(state)
                     _tui_progress(stdscr, "正在调用模型，请稍候...")
@@ -1737,6 +1765,32 @@ def cmd_tui(args) -> int:
         return 0
     print("未保存，已退出")
     return 0
+
+
+def reload_rime() -> tuple[bool, str]:
+    """Ask a running Squirrel to redeploy Rime (applies schema/dict changes)."""
+    candidates = []
+    app_env = os.environ.get("SQUIRREL_APP")
+    if app_env:
+        candidates.append(Path(app_env))
+    candidates.append(Path("/Library/Input Methods/Squirrel.app"))
+    for app in candidates:
+        binary = app / "Contents" / "MacOS" / "Squirrel"
+        if binary.exists():
+            try:
+                proc = subprocess.run(
+                    [str(binary), "--reload"],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+            except Exception as error:  # noqa: BLE001 - report to caller
+                return False, f"执行失败: {error}"
+            if proc.returncode == 0:
+                return True, "已通知鼠须管重新部署 Rime"
+            detail = (proc.stderr or proc.stdout or "").strip()
+            return False, f"Squirrel --reload 退出码 {proc.returncode} {detail}".strip()
+    return False, "未找到 Squirrel.app"
 
 
 def cmd_init(args) -> int:
@@ -1880,8 +1934,19 @@ def main(argv=None) -> int:
     p_test.add_argument("pinyin", nargs="?", default="zhegewentixuyaozaitaoluyixia")
     p_test.set_defaults(func=cmd_test)
 
+    p_reload = sub.add_parser(
+        "reload", help="redeploy Rime via Squirrel --reload"
+    )
+    p_reload.set_defaults(func=cmd_reload)
+
     args = parser.parse_args(argv)
     return args.func(args)
+
+
+def cmd_reload(args) -> int:
+    ok, detail = reload_rime()
+    print(detail, file=sys.stdout if ok else sys.stderr)
+    return 0 if ok else 1
 
 
 def _run_install_schema() -> int:

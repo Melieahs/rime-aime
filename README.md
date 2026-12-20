@@ -92,7 +92,8 @@ rime-ai-config tui
 
 - `↑`/`↓` 或 `j`/`k` 移动，`Enter`/空格 编辑或切换；`s` 保存并退出，`q` 放弃，`t` 保存后测试 API。
 - 可修改：服务商、接口地址、模型 ID、API Key（隐藏输入、留空保持、`-` 清除）、思考模式/思考力度、AI 结果数量 `result_count`、多候选最短拼音长度 `multi_min_input_length`、位置 `position`、候选注释、防抖 `debounce_ms`、输入长度阈值、超时、max_tokens、温度、上下文长度、调试日志、自动学习开关。
-- 动作项：**词库与记忆**（见下）、安装/更新 rime-aime 配方文件、测试 API 连接。
+- 动作项：**词库与记忆**（见下，顶部显示 AI 画像整理次数与距下次还差几笔上屏）、安装/更新 rime-aime 配方文件（自动调用 `Squirrel --reload` 重新部署）、测试 API 连接、重新部署鼠须管 Rime。
+- 命令行也可部署：`rime-ai-config reload`（等价于 `Squirrel --reload`）。
 - 配置修改后插件会自动重载（不需要重装引擎）。
 
 ### ai_candidate.yaml 配置项
@@ -133,6 +134,7 @@ rime-ai-config tui
 - 继续打字会立即取消/丢弃旧请求，普通候选照常显示；新停顿后再次自动出结果。
 - `result_count > 1` 且输入达到 `multi_min_input_length` 时，一次请求最多显示 N 条 AI 候选，宁缺毋滥；短输入只保留最佳候选。
 - 同一「上文 + 拼音」结果会缓存；退格回到之前输入时立即命中。
+- 后台线程复用同一个 libcurl 连接（keep-alive），连续请求省去重复 TLS 握手；调试日志超过 2 MB 自动轮转为 `ai_candidate.log.1`。
 - 请求失败不会在候选列表插入错误候选，只记录到 `~/Library/Rime/ai_candidate.log`（不会记录 API Key）。
 
 ### 提示词与上下文机制（参考 UnimeType 设计）

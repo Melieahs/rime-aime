@@ -41,6 +41,19 @@ void EnsureCurlInitialized() {
   std::call_once(flag, [] { curl_global_init(CURL_GLOBAL_DEFAULT); });
 }
 
+// One reusable easy handle per worker thread. curl_easy_reset() clears the
+// per-request options but keeps live connections, so consecutive requests from
+// the same session reuse the keep-alive connection and skip TLS setup.
+struct ThreadCurlHandle {
+  CURL* handle = nullptr;
+  ThreadCurlHandle() { handle = curl_easy_init(); }
+  ~ThreadCurlHandle() {
+    if (handle != nullptr) {
+      curl_easy_cleanup(handle);
+    }
+  }
+};
+
 }  // namespace
 
 HttpResponse HttpPostJson(const std::string& url,
@@ -52,11 +65,17 @@ HttpResponse HttpPostJson(const std::string& url,
   EnsureCurlInitialized();
   HttpResponse response;
 
-  CURL* curl = curl_easy_init();
+  thread_local ThreadCurlHandle holder;
+  CURL* curl = holder.handle;
+  if (!curl) {
+    holder.handle = curl_easy_init();
+    curl = holder.handle;
+  }
   if (!curl) {
     response.error = "curl_easy_init failed";
     return response;
   }
+  curl_easy_reset(curl);
 
   struct curl_slist* header_list = nullptr;
   for (const std::string& header : headers) {
@@ -107,7 +126,6 @@ HttpResponse HttpPostJson(const std::string& url,
   if (header_list) {
     curl_slist_free_all(header_list);
   }
-  curl_easy_cleanup(curl);
   return response;
 }
 

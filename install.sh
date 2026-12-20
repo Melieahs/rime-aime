@@ -40,6 +40,9 @@ sudo mv -f "$PLUGIN_DIR/.librime-aime.new" "$PLUGIN_DIR/librime-aime.dylib"
 
 echo "==> installing recipe files"
 "$ROOT/tools/rime-ai-config" install-schema
+if [[ -x "$SQUIRREL_APP/Contents/MacOS/Squirrel" ]]; then
+  "$ROOT/tools/rime-ai-config" reload || true
+fi
 
 echo ""
 echo "Installed. Next steps:"
