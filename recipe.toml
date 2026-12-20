@@ -8,4 +8,5 @@ source = [
   "rime_aime.dict.yaml",
   "default.yaml",
   "squirrel.yaml",
+  "squirrel.custom.yaml",
 ]

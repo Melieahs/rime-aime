@@ -1,0 +1,5 @@
+# encoding: utf-8
+# rime-aime 默认外观：候选横排、字号 15、每页 6 项（page_size 见方案 menu 配置）
+patch:
+  style/candidate_list_layout: linear
+  style/font_point: 15

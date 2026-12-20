@@ -16,7 +16,8 @@
 | --- | --- |
 | `rime_aime.schema.yaml` | 独立方案「AI 拼音」（`schema_id: rime_aime`），翻译器为 `rime_aime_translator` |
 | `rime_aime.dict.yaml` | 独立拼音词典（源自 Rime 朙月词典，保留原署名头） |
-| `default.yaml` / `squirrel.yaml` | 配方默认配置（可选复制；`install.sh` 不覆盖你的现有 `default.yaml`） |
+| `default.yaml` / `squirrel.yaml` | 配方默认配置（可选复制；`install.sh` 不覆盖你的现有 `default.yaml`）；`squirrel.yaml` 默认候选横排、字号 15 |
+| `squirrel.custom.yaml` | 鼠须管默认外观补丁：横排 `linear`、字号 15；每页候选数由方案 `menu/page_size: 6` 控制 |
 | `recipe.yaml` / `recipe.toml` | 配方安装清单（rime-ice 风格） |
 | `src/` | 原生异步引擎（librime 动态模块）：后台请求、防抖/取消/缓存、多候选、记忆学习 |
 | `Makefile` | 构建 `build/librime-aime.dylib` 与测试程序 |

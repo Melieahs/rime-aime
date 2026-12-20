@@ -22,7 +22,7 @@ style:
   #color_scheme_dark: solarized_dark
 
   # horizontal is Deprecated since 0.36, Squirrel 0.15, removed since 1.0.1
-  candidate_list_layout: stacked  # stacked | linear
+  candidate_list_layout: linear  # stacked | linear
   text_orientation: horizontal  # horizontal | vertical
   inline_preedit: true
   # Whether to embed selected candidate as text in input field
@@ -58,7 +58,7 @@ style:
   # adjust the base line of text
   #base_offset: 0
   font_face: 'Avenir'
-  font_point: 16
+  font_point: 15
   #label_font_face: 'Avenir'
   #label_font_point: 12
   #comment_font_face: 'Avenir'
